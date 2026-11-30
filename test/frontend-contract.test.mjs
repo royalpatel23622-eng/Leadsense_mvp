@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-const [html, core, experience] = await Promise.all([
+const [html, core, experience, intelligence, discovery] = await Promise.all([
   readFile(new URL('../outputs/index.html', import.meta.url), 'utf8'),
   readFile(new URL('../outputs/app-1.js', import.meta.url), 'utf8'),
   readFile(new URL('../outputs/product-experience.js', import.meta.url), 'utf8'),
+  readFile(new URL('../outputs/app-2.js', import.meta.url), 'utf8'),
+  readFile(new URL('../outputs/discovery-enhancements.js', import.meta.url), 'utf8'),
 ]);
 
 test('discovery UI wires the frontend contract and requested-count control', () => {
@@ -36,4 +38,12 @@ test('creator country and search region remain separate controls', () => {
   assert.match(experience, /label for="countryFilter"/);
   assert.match(experience, /label for="regionFilter"/);
   assert.doesNotMatch(experience, /selectedCountry\.onchange\s*=\s*\(\)\s*=>\s*\{\s*if\s*\(selectedCountry\.value/);
+});
+
+test('AI remains same-origin and the browser no longer connects to local Ollama', () => {
+  assert.match(intelligence, /\/api\/website-intelligence\/analyze/);
+  assert.match(intelligence, /Array\.isArray\(response\.findings\)\?response:/);
+  assert.doesNotMatch(intelligence, /127\.0\.0\.1:11434|OLLAMA_ORIGINS|ollamaLocalFetch/);
+  assert.match(discovery, /aiStatus === 'ready'/);
+  assert.match(discovery, /Review each filter before searching/);
 });

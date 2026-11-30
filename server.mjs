@@ -12,6 +12,8 @@ import { isShortDurationCandidate } from './lib/youtube-metadata.mjs';
 import { attachProvenance } from './lib/creator-provenance.mjs';
 import { classifyCreatorEvidence } from './lib/creator-evidence.mjs';
 import { scanWebsite as scanPublicWebsite } from './lib/website-intelligence.mjs';
+import { interpretWebsiteScan, interpretYoutubeSearch, deterministicAiFallback } from './lib/ai-intelligence.mjs';
+import { DEFAULT_GROQ_MODEL } from './lib/groq-provider.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.join(ROOT, 'outputs');
@@ -35,6 +37,15 @@ const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const SUPABASE_AUTH_KEY = process.env.SUPABASE_PUBLISHABLE_KEY || SUPABASE_KEY;
 const YOUTUBE_KEY = process.env.YOUTUBE_API_KEY || '';
+const AI_PROVIDER = String(process.env.AI_PROVIDER || 'groq').trim().toLowerCase();
+const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
+const GROQ_MODEL = process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL;
+const AI_TIMEOUT_SECONDS = Math.max(5, Math.min(120, Number(process.env.AI_TIMEOUT_SECONDS || 45)));
+const AI_MAX_RETRIES = Math.max(0, Math.min(2, Number(process.env.AI_MAX_RETRIES ?? 1)));
+const AI_GLOBAL_DAILY_REQUEST_LIMIT = Math.max(1, Math.min(100_000, Number(process.env.AI_GLOBAL_DAILY_REQUEST_LIMIT || process.env.AI_MAX_DAILY_REQUESTS || 100)));
+const AI_GLOBAL_DAILY_CATEGORY_LIMIT = Math.max(1, Math.min(AI_GLOBAL_DAILY_REQUEST_LIMIT, Number(process.env.AI_GLOBAL_DAILY_CATEGORY_LIMIT || 50)));
+const AI_USER_DAILY_REQUEST_LIMIT = Math.max(1, Math.min(10_000, Number(process.env.AI_USER_DAILY_REQUEST_LIMIT || 20)));
+const AI_USER_DAILY_CATEGORY_LIMIT = Math.max(1, Math.min(AI_USER_DAILY_REQUEST_LIMIT, Number(process.env.AI_USER_DAILY_CATEGORY_LIMIT || 10)));
 const SEARCH_LIMIT = Math.max(1, Math.min(100, Number(process.env.YOUTUBE_DAILY_SEARCH_LIMIT || 40)));
 const OTHER_UNITS_LIMIT = Math.max(1, Math.min(10_000, Number(process.env.YOUTUBE_DAILY_OTHER_UNITS_LIMIT || 9_000)));
 const USER_DAILY_SEARCH_LIMIT = Math.max(1, Math.min(1000, Number(process.env.USER_DAILY_SEARCH_LIMIT || 10)));
@@ -50,6 +61,9 @@ const LIMIT_WINDOW_MS = 60_000;
 const ipBuckets = new Map();
 let localSearchDate = '';
 let localSearchCalls = 0;
+const localAiUsage = new Map();
+
+function aiConfigured() { return AI_PROVIDER === 'groq' && Boolean(GROQ_API_KEY); }
 
 const securityHeaders = {
   'X-Content-Type-Options': 'nosniff',
@@ -98,8 +112,10 @@ function rateLimitPolicy(pathname) {
   if (pathname === '/api/auth/signup') return { bucket: 'auth-signup', limit: AUTH_SIGNUP_RATE_LIMIT };
   if (pathname === '/api/youtube/search') return { bucket: 'youtube-search', limit: YOUTUBE_SEARCH_RATE_LIMIT };
   if (pathname === '/api/youtube/inspect') return { bucket: 'youtube-inspect', limit: YOUTUBE_INSPECT_RATE_LIMIT };
+  if (pathname === '/api/search/interpret') return { bucket: 'ai-youtube-interpret', limit: 12 };
   if (/^\/api\/prospects\/[0-9a-f-]{36}\/website-scan$/i.test(pathname)) return { bucket: 'website-scan', limit: 3 };
   if (pathname === '/api/website-intelligence') return { bucket: 'website-intelligence', limit: 3 };
+  if (pathname === '/api/website-intelligence/analyze') return { bucket: 'ai-website-analysis', limit: 3 };
   return { bucket: 'api', limit: RATE_LIMIT };
 }
 
@@ -207,9 +223,12 @@ async function dbRequest(tableOrRpc, { method = 'GET', query = '', body, prefer 
     if (tableOrRpc === 'rpc/take_user_youtube_api_slot' && (data?.code === 'PGRST202' || /could not find the function .*take_user_youtube_api_slot.*schema cache/i.test(detail))) {
       throw Object.assign(new Error('Supabase is missing the YouTube quota function. Apply migrations/003_youtube_quota_accounting.sql in the Supabase SQL Editor, then retry the search.'), { status: 503, code: 'QUOTA_MIGRATION_REQUIRED' });
     }
+    if (['rpc/take_ai_usage_slot', 'rpc/record_ai_usage_metrics'].includes(tableOrRpc) && (data?.code === 'PGRST202' || /could not find the function .*ai_usage.*schema cache/i.test(detail))) {
+      throw Object.assign(new Error('Supabase is missing the AI usage migration. Apply migrations/008_ai_usage_limits.sql, then retry.'), { status: 503, code: 'AI_USAGE_MIGRATION_REQUIRED' });
+    }
     const err = new Error(detail || `Database request failed (${response.status}).`);
-    err.code = detail.includes('API_RATE_LIMITED') ? 'API_RATE_LIMITED' : detail.includes('DAILY_YOUTUBE_QUOTA_LIMIT') ? 'DAILY_YOUTUBE_QUOTA_LIMIT' : detail.includes('USER_DAILY_YOUTUBE_API_LIMIT') ? 'USER_DAILY_YOUTUBE_API_LIMIT' : detail.includes('DAILY_SEARCH_LIMIT') ? 'DAILY_SEARCH_LIMIT' : detail.includes('USER_DAILY_SEARCH_LIMIT') ? 'USER_DAILY_SEARCH_LIMIT' : detail.includes('USER_DAILY_ANALYSIS_LIMIT') ? 'USER_DAILY_ANALYSIS_LIMIT' : 'DATABASE_ERROR';
-    err.status = ['API_RATE_LIMITED','DAILY_YOUTUBE_QUOTA_LIMIT','USER_DAILY_YOUTUBE_API_LIMIT','DAILY_SEARCH_LIMIT','USER_DAILY_SEARCH_LIMIT','USER_DAILY_ANALYSIS_LIMIT'].includes(err.code) ? 429 : response.status >= 500 ? 503 : 400;
+    err.code = detail.includes('API_RATE_LIMITED') ? 'API_RATE_LIMITED' : detail.includes('AI_GLOBAL_DAILY_LIMIT') ? 'AI_GLOBAL_DAILY_LIMIT' : detail.includes('AI_CATEGORY_DAILY_LIMIT') ? 'AI_CATEGORY_DAILY_LIMIT' : detail.includes('AI_USER_DAILY_LIMIT') ? 'AI_USER_DAILY_LIMIT' : detail.includes('DAILY_YOUTUBE_QUOTA_LIMIT') ? 'DAILY_YOUTUBE_QUOTA_LIMIT' : detail.includes('USER_DAILY_YOUTUBE_API_LIMIT') ? 'USER_DAILY_YOUTUBE_API_LIMIT' : detail.includes('DAILY_SEARCH_LIMIT') ? 'DAILY_SEARCH_LIMIT' : detail.includes('USER_DAILY_SEARCH_LIMIT') ? 'USER_DAILY_SEARCH_LIMIT' : detail.includes('USER_DAILY_ANALYSIS_LIMIT') ? 'USER_DAILY_ANALYSIS_LIMIT' : 'DATABASE_ERROR';
+    err.status = ['API_RATE_LIMITED','AI_GLOBAL_DAILY_LIMIT','AI_CATEGORY_DAILY_LIMIT','AI_USER_DAILY_LIMIT','DAILY_YOUTUBE_QUOTA_LIMIT','USER_DAILY_YOUTUBE_API_LIMIT','DAILY_SEARCH_LIMIT','USER_DAILY_SEARCH_LIMIT','USER_DAILY_ANALYSIS_LIMIT'].includes(err.code) ? 429 : response.status >= 500 ? 503 : 400;
     throw err;
   }
   return data;
@@ -335,6 +354,40 @@ async function reserveUserSearch(userId, limit = USER_DAILY_SEARCH_LIMIT) {
 async function reserveUserAnalysis(userId) {
   const count = await dbRequest('rpc/take_user_analysis_slot', { method: 'POST', body: { p_user_id: userId, p_daily_limit: USER_DAILY_ANALYSIS_LIMIT } });
   return Number(count);
+}
+
+async function reserveAiUsage(userId, category) {
+  if (!['websignal', 'youtube_interpretation'].includes(category)) throw Object.assign(new Error('Unsupported AI usage category.'), { status: 400, code: 'AI_CATEGORY_INVALID' });
+  if (databaseConfigured()) {
+    return dbRequest('rpc/take_ai_usage_slot', { method: 'POST', body: {
+      p_user_id: userId,
+      p_category: category,
+      p_global_limit: AI_GLOBAL_DAILY_REQUEST_LIMIT,
+      p_global_category_limit: AI_GLOBAL_DAILY_CATEGORY_LIMIT,
+      p_user_limit: AI_USER_DAILY_REQUEST_LIMIT,
+      p_user_category_limit: AI_USER_DAILY_CATEGORY_LIMIT,
+    } });
+  }
+  if (process.env.NODE_ENV === 'production') throw Object.assign(new Error('Shared AI usage limits are not configured.'), { status: 503, code: 'AI_USAGE_STORE_UNAVAILABLE' });
+  const date = quotaDatePacific();
+  const key = `${date}:${userId}:${category}`;
+  const allKey = `${date}:${userId}:all`;
+  const globalKey = `${date}:global`;
+  const categoryKey = `${date}:category:${category}`;
+  const value = { user: Number(localAiUsage.get(key) || 0), userAll: Number(localAiUsage.get(allKey) || 0), global: Number(localAiUsage.get(globalKey) || 0), globalCategory: Number(localAiUsage.get(categoryKey) || 0) };
+  if (value.global >= AI_GLOBAL_DAILY_REQUEST_LIMIT) throw Object.assign(new Error('The shared daily AI request limit has been reached.'), { status: 429, code: 'AI_GLOBAL_DAILY_LIMIT' });
+  if (value.globalCategory >= AI_GLOBAL_DAILY_CATEGORY_LIMIT) throw Object.assign(new Error('The daily AI limit for this feature has been reached.'), { status: 429, code: 'AI_CATEGORY_DAILY_LIMIT' });
+  if (value.userAll >= AI_USER_DAILY_REQUEST_LIMIT || value.user >= AI_USER_DAILY_CATEGORY_LIMIT) throw Object.assign(new Error('Your daily AI request limit has been reached.'), { status: 429, code: 'AI_USER_DAILY_LIMIT' });
+  localAiUsage.set(key, value.user + 1); localAiUsage.set(allKey, value.userAll + 1); localAiUsage.set(globalKey, value.global + 1); localAiUsage.set(categoryKey, value.globalCategory + 1);
+  if (localAiUsage.size > 20_000) for (const entry of localAiUsage.keys()) if (!entry.startsWith(`${date}:`)) localAiUsage.delete(entry);
+  return { user: value.user + 1, userLimit: AI_USER_DAILY_CATEGORY_LIMIT, userTotal: value.userAll + 1, global: value.global + 1, globalLimit: AI_GLOBAL_DAILY_REQUEST_LIMIT, category: value.globalCategory + 1, categoryLimit: AI_GLOBAL_DAILY_CATEGORY_LIMIT };
+}
+
+async function recordAiUsage(userId, category, usage, latencyMs) {
+  if (!databaseConfigured()) return;
+  const inputTokens = Number.isSafeInteger(usage?.inputTokens) && usage.inputTokens > 0 ? usage.inputTokens : 0;
+  const outputTokens = Number.isSafeInteger(usage?.outputTokens) && usage.outputTokens > 0 ? usage.outputTokens : 0;
+  await dbRequest('rpc/record_ai_usage_metrics', { method: 'POST', body: { p_user_id: userId, p_category: category, p_input_tokens: inputTokens, p_output_tokens: outputTokens, p_latency_ms: Math.max(0, Math.min(120_000, Math.round(Number(latencyMs) || 0))) } });
 }
 
 function parseGoogleError(status, payload) {
@@ -832,13 +885,36 @@ async function handleApi(req, res, url, services = {}) {
       try { usage = await currentUsage(); database = 'connected'; }
       catch { database = 'unavailable'; }
     }
-    return send(res, 200, { ok: true, database, youtube: YOUTUBE_KEY ? 'configured' : 'not_configured', auth: SUPABASE_URL && SUPABASE_AUTH_KEY ? 'configured' : 'not_configured', searchUsage: usage, noLogin: false });
+    return send(res, 200, { ok: true, database, youtube: YOUTUBE_KEY ? 'configured' : 'not_configured', auth: SUPABASE_URL && SUPABASE_AUTH_KEY ? 'configured' : 'not_configured', ai: aiConfigured() ? 'configured' : 'not_configured', searchUsage: usage, noLogin: false });
   }
 
   if (pathname === '/api/search/interpret' && method === 'POST') {
     const body = await readJson(req, 4_000);
-    const result = interpretSearchQuery(body.query);
-    return send(res, 200, result);
+    const query = requireText(body.query, 'Search description', 1000);
+    const deterministic = interpretSearchQuery(query);
+    if (!aiConfigured()) return send(res, 200, { ...deterministic, aiStatus: 'not_configured', aiNotice: 'AI is not configured. These draft filters were made with the built-in text helper.' });
+    const user = await currentUser(req, res);
+    if (!user) return send(res, 200, { ...deterministic, aiStatus: 'sign_in_required', aiNotice: 'Sign in to use AI search interpretation. These draft filters were made with the built-in text helper.' });
+    const reserve = services.reserveAiUsage || reserveAiUsage;
+    const record = services.recordAiUsage || recordAiUsage;
+    let quota;
+    try { quota = await reserve(user.id, 'youtube_interpretation'); }
+    catch (error) {
+      const fallback = deterministicAiFallback(error);
+      return send(res, 200, { ...deterministic, aiStatus: 'fallback', aiNotice: fallback.message, aiErrorCode: fallback.code });
+    }
+    const startedAt = Date.now();
+    let usage = null;
+    try {
+      const interpret = services.interpretYoutubeSearch || interpretYoutubeSearch;
+      const result = await interpret(query, deterministic, { apiKey: GROQ_API_KEY, model: GROQ_MODEL, timeoutMs: AI_TIMEOUT_SECONDS * 1000, maxRetries: AI_MAX_RETRIES });
+      usage = result.usage;
+      return send(res, 200, { ...result.result, aiStatus: 'ready', aiUsage: quota });
+    } catch (error) {
+      usage = error.usage || null;
+      const fallback = deterministicAiFallback(error);
+      return send(res, 200, { ...deterministic, aiStatus: 'fallback', aiNotice: fallback.message, aiErrorCode: fallback.code, aiUsage: quota });
+    } finally { await Promise.resolve(record(user.id, 'youtube_interpretation', usage, Date.now() - startedAt)).catch(() => {}); }
   }
 
   if (pathname === '/api/youtube/search' && method === 'POST') {
@@ -882,7 +958,7 @@ async function handleApi(req, res, url, services = {}) {
         dbCount('app_users'), dbCount('app_users', 'status=eq.active'), dbCount('discovery_searches'), dbCount('discovery_searches', 'status=eq.completed'), dbCount('api_error_logs'),
         dbRequest('youtube_api_usage', { query: new URLSearchParams({ select: 'search_calls,other_units', usage_date: `eq.${quotaDatePacific()}`, limit: '1' }).toString() }),
       ]);
-      return send(res, 200, { users, activeUsers, searches, discoveredChannels: null, analyzedLeads: null, apiCallsToday: Number(dailyUsage?.[0]?.search_calls || 0), apiMetadataUnitsToday: Number(dailyUsage?.[0]?.other_units || 0), apiErrors: errors, searchSuccessRate: searches ? Math.round(completedSearches / searches * 100) : null, system: { database: 'connected', youtube: YOUTUBE_KEY ? 'configured' : 'not_configured', auth: 'configured', ai: process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY ? 'configured' : 'not_configured', billing: 'not_configured' } });
+      return send(res, 200, { users, activeUsers, searches, discoveredChannels: null, analyzedLeads: null, apiCallsToday: Number(dailyUsage?.[0]?.search_calls || 0), apiMetadataUnitsToday: Number(dailyUsage?.[0]?.other_units || 0), apiErrors: errors, searchSuccessRate: searches ? Math.round(completedSearches / searches * 100) : null, system: { database: 'connected', youtube: YOUTUBE_KEY ? 'configured' : 'not_configured', auth: 'configured', ai: aiConfigured() ? 'configured' : 'not_configured', billing: 'not_configured' } });
     }
     if (pathname === '/api/admin/users' && method === 'GET') {
       const search = optionalText(url.searchParams.get('q'), 120);
@@ -1084,6 +1160,36 @@ async function handleApi(req, res, url, services = {}) {
     const scan = services.scanWebsite || scanPublicWebsite;
     const report = await scan(body.url, { pageLimit: Number(body.pageLimit) === 10 ? 10 : 5 });
     return send(res, 200, report);
+  }
+  if (pathname === '/api/website-intelligence/analyze' && method === 'POST') {
+    const user = await currentUser(req, res);
+    if (!user) return safeError(res, 401, 'AUTH_REQUIRED', 'Sign in to use AI interpretation. Your existing deterministic scan remains available.');
+    const body = await readJson(req, 2_000);
+    if (typeof body.url !== 'string' || !body.url.trim()) return safeError(res, 400, 'WEBSITE_REQUIRED', 'Enter a public website address to analyse.');
+    if (body.pageLimit !== undefined && ![5, 10].includes(Number(body.pageLimit))) return safeError(res, 400, 'INVALID_PAGE_LIMIT', 'Choose a scan size of 5 or 10 pages.');
+    if (!aiConfigured()) return send(res, 200, { aiStatus: 'not_configured', aiNotice: 'AI is not configured. Your deterministic website scan is unchanged.' });
+    const reserve = services.reserveAiUsage || reserveAiUsage;
+    const record = services.recordAiUsage || recordAiUsage;
+    let quota;
+    try { quota = await reserve(user.id, 'websignal'); }
+    catch (error) {
+      const fallback = deterministicAiFallback(error);
+      return send(res, 200, { aiStatus: 'fallback', aiNotice: fallback.message, aiErrorCode: fallback.code });
+    }
+    const scan = services.scanWebsite || scanPublicWebsite;
+    const report = await scan(body.url, { pageLimit: Number(body.pageLimit) === 10 ? 10 : 5 });
+    const startedAt = Date.now();
+    let usage = null;
+    try {
+      const analyze = services.interpretWebsiteScan || interpretWebsiteScan;
+      const result = await analyze(report, { apiKey: GROQ_API_KEY, model: GROQ_MODEL, timeoutMs: AI_TIMEOUT_SECONDS * 1000, maxRetries: AI_MAX_RETRIES });
+      usage = result.usage;
+      return send(res, 200, { ...report, aiAnalysis: result.analysis, aiStatus: 'ready', aiUsage: quota });
+    } catch (error) {
+      usage = error.usage || null;
+      const fallback = deterministicAiFallback(error);
+      return send(res, 200, { ...report, aiAnalysis: null, aiStatus: 'fallback', aiNotice: fallback.message, aiErrorCode: fallback.code, aiUsage: quota });
+    } finally { await Promise.resolve(record(user.id, 'websignal', usage, Date.now() - startedAt)).catch(() => {}); }
   }
   const prospectMatch = pathname.match(/^\/api\/prospects\/([0-9a-f-]{36})$/i);
   if (prospectMatch && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(prospectMatch[1])) return safeError(res, 400, 'INVALID_ID', 'That record id is not valid.');

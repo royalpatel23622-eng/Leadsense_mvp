@@ -17,3 +17,19 @@ test('profile trigger remains installed while its SECURITY DEFINER RPC is not gr
   assert.match(hardeningMigration, profileRevoke);
   assert.doesNotMatch(hardeningMigration, /drop\s+trigger|drop\s+function|delete\s+from/i);
 });
+
+test('AI usage migration enforces global and per-user counters and keeps RPCs service-only', async () => {
+  const migration = await readMigration('008_ai_usage_limits.sql');
+  assert.match(migration, /create table if not exists public\.ai_usage_daily/i);
+  assert.match(migration, /category in \('all', 'websignal', 'youtube_interpretation'\)/i);
+  assert.match(migration, /create or replace function public\.take_ai_usage_slot/i);
+  assert.match(migration, /AI_GLOBAL_DAILY_LIMIT/);
+  assert.match(migration, /AI_CATEGORY_DAILY_LIMIT/);
+  assert.match(migration, /AI_USER_DAILY_LIMIT/);
+  assert.match(migration, /alter table public\.ai_usage_daily enable row level security/i);
+  assert.match(migration, /revoke all on function public\.take_ai_usage_slot[^;]+from public, anon, authenticated/i);
+  assert.match(migration, /grant execute on function public\.take_ai_usage_slot[^;]+to service_role/i);
+  assert.match(migration, /record_ai_usage_metrics/i);
+  assert.match(migration, /usage_date < v_date - 90/i);
+  assert.doesNotMatch(migration, /prompt text|response text|completion text/i);
+});

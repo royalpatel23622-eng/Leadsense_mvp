@@ -25,7 +25,7 @@ function mount() {
     <section id="searchPreviewTools" class="search-preview-tools" aria-label="Review your search filters">
       <div class="search-preview-heading"><div><strong>Make your search more specific</strong><p>Describe your ideal customer, then review the draft filters before searching.</p></div><button id="interpretSearch" class="soft-btn" type="button">Review my search</button></div>
       <div id="interpretedFilters" class="interpreted-filters" hidden>
-        <div class="draft-note"><b>Draft filters</b><span>This is a simple text helper, not an AI result. Check and change each field before you search.</span></div>
+        <div class="draft-note"><b>Draft filters</b><span id="aiInterpretNotice">Review and change each field before you search.</span></div>
         <div class="draft-grid">
           <label>Your service (context only)<select id="serviceFilter"><option value="">Choose a service</option>${services.map(service => `<option>${service}</option>`).join('')}</select></label>
           <label>Search words<input id="searchTermsFilter" maxlength="120" placeholder="e.g. gaming"></label>
@@ -61,6 +61,10 @@ function mount() {
       const data = await response.json();
       if (!response.ok) throw new Error(data?.error?.message || 'Could not read that description. Try a shorter phrase.');
       const filters = data.filters;
+      const aiNotice = box.querySelector('#aiInterpretNotice');
+      if (aiNotice) aiNotice.textContent = data.aiStatus === 'ready'
+        ? `AI draft (${data.provider || 'Groq'}). Review each filter before searching.`
+        : data.aiNotice || 'Built-in text helper draft. Review each filter before searching.';
       output.hidden = false;
       box.querySelector('#serviceFilter').value = filters.service || '';
       box.querySelector('#searchTermsFilter').value = filters.searchTerms || '';
