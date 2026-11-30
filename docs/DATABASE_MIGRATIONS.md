@@ -21,8 +21,9 @@ For a new project, apply:
 5. `migrations/005_creator_workspace_retention.sql`
 6. `migrations/006_shared_api_rate_limits.sql`
 7. `migrations/007_restrict_profile_trigger_rpc.sql`
+8. `migrations/008_ai_usage_limits.sql` (only when enabling Groq; it is safe to leave unapplied while AI is disabled)
 
-For an existing project that has already applied migrations 002–006, apply only 007. For a project partway through the order, continue with the first missing migration. Do not rerun earlier files to try to repair a failed migration.
+For an existing project that has already applied migrations 002–006, apply 007, then optionally 008 when enabling Groq. For a project partway through the order, continue with the first missing migration. Do not rerun earlier files to try to repair a failed migration.
 
 Migrations 004 and 005 schedule `pg_cron` jobs. Supabase must support and have the `pg_cron` extension enabled. If the extension or the `cron` schema is unavailable, stop and enable the supported extension in the Supabase dashboard before retrying the failed migration.
 
@@ -95,6 +96,22 @@ If discovery reports `QUOTA_MIGRATION_REQUIRED` or Supabase says it cannot find 
 5. Verify the functions with `to_regprocedure('public.take_user_youtube_api_slot(uuid,integer)')` and `to_regprocedure('public.take_youtube_api_slot(text,integer,integer)')`.
 
 The app turns the raw PostgREST schema-cache message into this migration-specific guidance. It does not silently skip the atomic user/app quota reservation. The local mocked test verifies this error path; only the configured Supabase project can confirm its migration state.
+
+## Optional Groq usage RPC missing
+
+Before setting `GROQ_API_KEY` in production, apply `008_ai_usage_limits.sql` to staging and verify the objects below. It stores daily request/token/latency aggregates only, prunes rows older than 90 days during AI slot reservation, and does not store prompts or model output.
+
+```sql
+select to_regclass('public.ai_usage_daily') as ai_usage_daily,
+       to_regprocedure('public.take_ai_usage_slot(uuid,text,integer,integer,integer,integer)') as take_ai_usage_slot,
+       to_regprocedure('public.record_ai_usage_metrics(uuid,text,integer,integer,integer)') as record_ai_usage_metrics;
+
+select has_function_privilege('anon', 'public.take_ai_usage_slot(uuid,text,integer,integer,integer,integer)', 'EXECUTE') as anon_can_call,
+       has_function_privilege('authenticated', 'public.take_ai_usage_slot(uuid,text,integer,integer,integer,integer)', 'EXECUTE') as signed_in_can_call,
+       has_function_privilege('service_role', 'public.take_ai_usage_slot(uuid,text,integer,integer,integer,integer)', 'EXECUTE') as service_role_can_call;
+```
+
+The table and functions should exist; anon and authenticated execution should be `false`, and service-role execution should be `true`. Do not apply this migration to a live project without first reviewing the target project and taking a backup.
 
 ## Ownership and retention
 

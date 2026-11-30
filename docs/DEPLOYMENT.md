@@ -7,6 +7,7 @@ LeadSense is a Node.js web service with a static HTML/JavaScript frontend. Rende
 - A Supabase project with the migrations in [DATABASE_MIGRATIONS.md](DATABASE_MIGRATIONS.md) applied.
 - A server that runs the Node app and can reach Supabase and Google's YouTube Data API.
 - A YouTube Data API key for live channel discovery and inspection. Without it, the app reports that live search is not configured.
+- Optional Groq API account and server-side key for AI interpretation. Without it, deterministic filters and website reports remain available.
 
 ## Deploy to Render
 
@@ -35,6 +36,10 @@ LeadSense is a Node.js web service with a static HTML/JavaScript frontend. Rende
 | Variable | Purpose |
 |---|---|
 | `YOUTUBE_API_KEY` | Server-only key for the official YouTube Data API |
+
+### Optional Groq interpretation
+
+Apply `migrations/008_ai_usage_limits.sql` to Supabase before enabling AI. Then set `AI_PROVIDER=groq` and `GROQ_API_KEY` in Render Environment. `GROQ_MODEL` defaults to `openai/gpt-oss-20b`; `AI_TIMEOUT_SECONDS`, `AI_MAX_RETRIES`, and the `AI_*_DAILY_*_LIMIT` settings are bounded server-side. The Groq key must remain in Render's secret environment field; never add it to frontend files or `render.yaml`.
 
 ### Optional safeguards and proxy settings
 
