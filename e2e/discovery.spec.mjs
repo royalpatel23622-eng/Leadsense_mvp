@@ -137,6 +137,44 @@ test('CRM scans a saved public website and shows source-backed technical checks'
   expect(errors).toEqual([]);
 });
 
+test('Website Intelligence is a separate LeadSense tool using source-linked scan results on desktop and mobile', async ({ page }) => {
+  const scans = [];
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname === '/api/auth/session') return route.fulfill({ json: { authenticated: true, user: { id: 'user-1', email: 'test@example.com', role: 'member' } } });
+    if (url.pathname === '/api/health') return route.fulfill({ json: { ok: true, database: 'connected', youtube: 'configured' } });
+    if (['/api/prospects', '/api/tasks', '/api/search-presets', '/api/searches'].includes(url.pathname)) return route.fulfill({ json: [] });
+    if (url.pathname === '/api/website-intelligence' && request.method() === 'POST') {
+      scans.push(request.postDataJSON());
+      return route.fulfill({ json: {
+        schemaVersion: 1, scannedAt: '2026-11-30T00:00:00Z', targetUrl: 'https://studio.example/', pagesScanned: 5, pageLimit: 10,
+        findings: [{ id: 'meta_description', status: 'finding', category: 'seo', severity: 'medium', summary: 'The home page does not include a meta description.', sourceUrl: 'https://studio.example/', evidence: 'No description tag found.' }],
+        opportunities: [{ id: 'seo_review', service: 'On-page SEO and website content', why: 'The scan found page metadata to review.', evidenceIds: ['meta_description'], intent: 'Unverified.' }],
+        technologies: [{ name: 'WordPress', evidence: 'WordPress asset path' }],
+        performance: { averageHtmlResponseMs: 180, htmlBytes: 12288, note: 'HTML response only.' },
+        pages: [{ url: 'https://studio.example/', status: 200, title: 'Studio', responseMs: 180 }], notice: 'This is an observable scan, not buying intent.',
+      } });
+    }
+    return route.fulfill({ status: 404, json: { error: { message: `Unexpected API route ${url.pathname}` } } });
+  });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(baseUrl);
+  await page.locator('[data-view="website-intelligence"]').click();
+  await expect(page.locator('h1')).toContainText('Find website');
+  await page.locator('#websiteIntelligenceUrl').fill('https://studio.example/');
+  await page.locator('#websiteIntelligencePageLimit').selectOption('10');
+  await page.locator('#websiteIntelligenceForm button[type="submit"]').click();
+  await expect(page.locator('.website-intelligence-report')).toContainText('The home page does not include a meta description.');
+  await expect(page.locator('.website-intelligence-report')).toContainText('On-page SEO and website content');
+  await expect(page.locator('.website-intelligence-report a[href="https://studio.example/"]').first()).toBeVisible();
+  expect(scans).toEqual([{ url: 'https://studio.example/', pageLimit: 10 }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
 test('mobile login gate works under CSP and uses the animated single-column layout', async ({ page }) => {
   let loggedIn = false;
   await page.setViewportSize({ width: 390, height: 844 });

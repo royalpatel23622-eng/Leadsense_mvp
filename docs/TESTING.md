@@ -32,6 +32,7 @@ Automated tests cannot prove these external behaviors. On a staging Supabase pro
 - Check CSP console errors and all primary flows in Chromium at 1440, 1280, 768, 390, and 360 CSS pixels.
 - Run one authorized YouTube search and inspection, check the UI's partial/quota messaging, and verify app counters against Cloud Console. Do not infer Google's full quota use from the app counter.
 - Run a website scan against a site you control and verify the exact page count and displayed signals. Also verify a site that redirects to a private IP is blocked. Automated scanner tests use mocked DNS and HTTP responses.
+- Verify Website Intelligence from its sidebar tool: an unauthenticated request is rejected, 5/10 page limits are enforced, findings link back to scanned pages, and service suggestions never claim purchase intent. Check the separate feature at 390px width. Automated crawler tests mock DNS and HTTP.
 
 
 Recent local coverage includes creator evidence freshness and classification, stale-source rechecks, resetting verification after source edits, missing Supabase quota-RPC diagnostics and failed search-history status, CSP script loading, and layout overflow at 360, 390, 768, 1280, and 1440 pixels. These tests use mocked services; they do not verify a live Supabase project or a deployed Render service.

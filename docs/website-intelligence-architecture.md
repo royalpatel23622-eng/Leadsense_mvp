@@ -2,13 +2,13 @@
 
 ## Status
 
-LeadSense now includes a bounded public-website HTML scan for a saved independent CRM prospect. It crawls the starting page and up to four selected same-site pages, reports source URLs, and checks basic metadata, headings, mobile viewport, contact page/form signals, common call-to-action wording, and HTTP errors on selected pages. It does not claim that a site is poor or that a business will buy.
+LeadSense includes **Website Intelligence** as a separate page in the existing application frontend, plus the original bounded scan action on a saved CRM prospect. The separate page can inspect up to 5 or 10 selected same-site public HTML pages. It reports source-linked SEO metadata, headings, mobile viewport, image alternative text, link names, form labels, contact/CTA signals, selected-page HTTP errors, common response security headers, technology markers, and approximate HTML response timing and byte counts. It groups some signals into possible freelancer service matches. It does not claim that a site is poor or that a business will buy.
 
-Reports are returned to the signed-in user for review and are not stored as verified evidence. The scanner does not execute JavaScript, download images, collect emails or phone numbers, inspect YouTube creator sites, measure page speed, or run Lighthouse. The independent CRM remains separate from YouTube-derived data.
+Reports are returned to the signed-in user for review and are not stored as verified evidence or scan history. The scanner does not execute JavaScript, download images, collect emails or phone numbers, inspect YouTube creator sites, measure full page speed/Core Web Vitals, run Lighthouse, or capture screenshots. The independent CRM remains separate from YouTube-derived data. LeadSense's current Node service and original UI remain in place; the Python runtime, Ollama integrations, database, PDF generator, and standalone WebSignal frontend have not been added.
 
 ## Boundary
 
-Keep website analysis in the server-side `lib/website-intelligence.mjs` module. The authenticated route accepts a saved prospect id, verifies ownership, then scans the website already stored on that prospect. It does not accept a client-provided URL in the scan request. The scanner returns a versioned report with findings and page provenance. It does not import YouTube discovery code, reuse YouTube API fields, or write to creator records.
+Keep website analysis in the server-side `lib/website-intelligence.mjs` module. The authenticated standalone route accepts a URL for a one-time public scan; strict URL, DNS, redirect, page, and byte limits apply. The CRM route verifies prospect ownership and scans only the saved website for that prospect. Both paths return a versioned report with source-page provenance. They do not import YouTube discovery code, reuse YouTube API fields, or write to creator records.
 
 Suggested interface:
 
@@ -17,13 +17,15 @@ scanWebsite(url) => Promise<{
   schemaVersion: 1,
   targetUrl: string,
   scannedAt: string,
-  checks: Array<{
+  findings: Array<{
     id: string,
-    status: 'finding' | 'clear' | 'not_checked',
+    status: 'finding' | 'review' | 'clear' | 'not_checked',
+    category: string,
     summary: string,
-    evidenceUrl?: string,
-    checkedAt: string
-  }>
+    sourceUrl: string,
+    evidence: string
+  }>,
+  opportunities: Array<{ service: string, why: string, evidenceIds: string[], intent: 'Unverified...' }>
 }>
 ```
 
@@ -33,7 +35,7 @@ The implementation reports observable page signals, not a universal quality or p
 
 1. Keep the scanner isolated from YouTube and independent CRM evidence classification.
 2. If reports become persistent, create a separate user-owned report table only after retention, deletion, re-scan, and source-provenance behavior are defined.
-3. Add checks only when their evidence can be observed without executing site code or inventing a metric. Mark unavailable checks as not checked.
+3. Add checks only when their evidence can be observed without executing site code or inventing a metric. Mark incomplete checks as not checked and heuristic signals as review.
 4. Keep the scanner's page, byte, redirect, request-time, DNS, and per-IP scan limits in place and add tests for any change.
 
 ## Security and operations requirements

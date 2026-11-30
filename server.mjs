@@ -99,6 +99,7 @@ function rateLimitPolicy(pathname) {
   if (pathname === '/api/youtube/search') return { bucket: 'youtube-search', limit: YOUTUBE_SEARCH_RATE_LIMIT };
   if (pathname === '/api/youtube/inspect') return { bucket: 'youtube-inspect', limit: YOUTUBE_INSPECT_RATE_LIMIT };
   if (/^\/api\/prospects\/[0-9a-f-]{36}\/website-scan$/i.test(pathname)) return { bucket: 'website-scan', limit: 3 };
+  if (pathname === '/api/website-intelligence') return { bucket: 'website-intelligence', limit: 3 };
   return { bucket: 'api', limit: RATE_LIMIT };
 }
 
@@ -1073,6 +1074,16 @@ async function handleApi(req, res, url, services = {}) {
     const scan = services.scanWebsite || scanPublicWebsite;
     const report = await scan(prospect.website);
     return send(res, 200, { ...report, prospect: { id: prospect.id, name: prospect.business_name } });
+  }
+  if (pathname === '/api/website-intelligence' && method === 'POST') {
+    const user = await currentUser(req, res);
+    if (!user) return safeError(res, 401, 'AUTH_REQUIRED', 'Sign in to use Website Intelligence.');
+    const body = await readJson(req, 2_000);
+    if (typeof body.url !== 'string' || !body.url.trim()) return safeError(res, 400, 'WEBSITE_REQUIRED', 'Enter a public website address to scan.');
+    if (body.pageLimit !== undefined && ![5, 10].includes(Number(body.pageLimit))) return safeError(res, 400, 'INVALID_PAGE_LIMIT', 'Choose a scan size of 5 or 10 pages.');
+    const scan = services.scanWebsite || scanPublicWebsite;
+    const report = await scan(body.url, { pageLimit: Number(body.pageLimit) === 10 ? 10 : 5 });
+    return send(res, 200, report);
   }
   const prospectMatch = pathname.match(/^\/api\/prospects\/([0-9a-f-]{36})$/i);
   if (prospectMatch && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(prospectMatch[1])) return safeError(res, 400, 'INVALID_ID', 'That record id is not valid.');

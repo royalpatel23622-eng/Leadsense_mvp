@@ -23,6 +23,7 @@ let rows = [];
 let taskRows = [];
 let upstreamCalls = [];
 let websiteScanCalls = [];
+let websiteScanOptions = [];
 
 function response(data, status = 200, headers = {}) {
   return new Response(data == null ? null : JSON.stringify(data), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -90,8 +91,9 @@ globalThis.fetch = async (input, init = {}) => {
 
 before(async () => {
   ({ createAppServer, securityHeadersFor, getClientIp } = await import('../server.mjs'));
-  server = createAppServer({ scanWebsite: async website => {
+  server = createAppServer({ scanWebsite: async (website, options = {}) => {
     websiteScanCalls.push(website);
+    websiteScanOptions.push(options);
     return { schemaVersion: 1, targetUrl: website, pagesScanned: 1, findings: [] };
   } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -102,7 +104,7 @@ after(async () => {
   globalThis.fetch = originalFetch;
 });
 
-function reset() { rows = []; taskRows = []; upstreamCalls = []; websiteScanCalls = []; revocationFail = false; rateLimitFail = false; }
+function reset() { rows = []; taskRows = []; upstreamCalls = []; websiteScanCalls = []; websiteScanOptions = []; revocationFail = false; rateLimitFail = false; }
 
 test('signup validates its inputs and login sets secure server-managed session cookies', async () => {
   reset();
@@ -258,6 +260,24 @@ test('website scan uses only the signed-in owner prospect website and never scan
   assert.equal(websiteScanCalls.length, 1);
   const dbCall = upstreamCalls.find(call => call.url.pathname.endsWith('/external_prospects'));
   assert.equal(dbCall.url.searchParams.get('user_id'), `eq.${userId}`);
+});
+
+test('standalone Website Intelligence requires sign-in and bounds the requested scan size', async () => {
+  reset();
+  const unauthenticated = await originalFetch(`${baseUrl}/api/website-intelligence`, { method: 'POST', headers: { origin: baseUrl, 'content-type': 'application/json' }, body: JSON.stringify({ url: 'https://public.example', pageLimit: 5 }) });
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(websiteScanCalls.length, 0);
+
+  const invalidLimit = await originalFetch(`${baseUrl}/api/website-intelligence`, { method: 'POST', headers: { cookie: 'leadsense_at=valid-access', origin: baseUrl, 'content-type': 'application/json' }, body: JSON.stringify({ url: 'https://public.example', pageLimit: 20 }) });
+  assert.equal(invalidLimit.status, 400);
+  assert.equal((await invalidLimit.json()).error.code, 'INVALID_PAGE_LIMIT');
+  assert.equal(websiteScanCalls.length, 0);
+
+  const scan = await originalFetch(`${baseUrl}/api/website-intelligence`, { method: 'POST', headers: { cookie: 'leadsense_at=valid-access', origin: baseUrl, 'content-type': 'application/json' }, body: JSON.stringify({ url: 'https://public.example', pageLimit: 10 }) });
+  assert.equal(scan.status, 200);
+  assert.equal((await scan.json()).targetUrl, 'https://public.example');
+  assert.deepEqual(websiteScanCalls, ['https://public.example']);
+  assert.deepEqual(websiteScanOptions, [{ pageLimit: 10 }]);
 });
 
 test('task create, update and delete are scoped to the signed-in user', async () => {

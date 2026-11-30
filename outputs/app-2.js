@@ -96,4 +96,66 @@ const runDiscoveryCore=window.runDiscovery;window.runDiscovery=async function(pa
 document.addEventListener('change',e=>{if(e.target?.id==='nicheFilter'&&liveDiscovery)window.runDiscovery()});
 const crmTableCore=window.crmTable;window.crmTable=function(){return prospects.length?crmTableCore():'<div class="panel empty">No businesses yet. Add one after researching its public website.</div>'};
 const opportunitiesCore=window.opportunities;window.opportunities=function(){return prospects.length?opportunitiesCore():`<section class="page">${pageTitle('Independent business research','Business opportunities.','Keep notes about businesses you research outside YouTube.',`<button class="primary-btn" data-action="newProspect">＋ Add business</button>`)}<div class="panel empty">No businesses yet. Add an independently researched business to start.</div></section>`};
+
+let websiteIntelligenceResult = null;
+let websiteIntelligenceBusy = false;
+window.websiteIntelligenceView = function(){
+  const report = websiteIntelligenceResult;
+  return `<section class="page website-intelligence-page">
+    <div class="discovery-hero website-intelligence-hero"><div class="discovery-copy"><span class="discovery-kicker"><i class="pulse-dot"></i> Website Intelligence</span><h1>Find website<br><span>signals worth a look.</span></h1><p>Scan a public business website for observable technical, search, accessibility, and enquiry-path signals. Review each source before you contact anyone.</p></div><div class="discovery-illustration" aria-hidden="true"><div class="disco-ring"></div><div class="disco-leaf"></div><div class="disco-core"></div><div class="disco-sun"></div><div class="disco-diamond"></div><div class="disco-tag"><b>Scan</b> · Public pages<br><b>Evidence</b> · Linked sources</div></div></div>
+    <form id="websiteIntelligenceForm" class="discovery-box website-intelligence-form"><div class="discovery-box-head"><strong>Which website should we review?</strong><span>This is separate from YouTube discovery and your CRM.</span></div><div class="discover-form"><label class="searchbox"><span aria-hidden="true">⌕</span><input id="websiteIntelligenceUrl" type="url" required maxlength="500" placeholder="https://example.com" value="${esc(report?.targetUrl || '')}" autocomplete="url"></label><button class="primary-btn blue" type="submit" ${websiteIntelligenceBusy?'disabled':''}>${websiteIntelligenceBusy?'Scanning…':'Scan website'} <span aria-hidden="true">↗</span></button></div><div class="refine-row website-intelligence-options"><span class="refine-label">Scan size</span><select id="websiteIntelligencePageLimit" aria-label="Choose website scan size"><option value="5" ${report?.pageLimit===5?'selected':''}>5 pages · quick scan</option><option value="10" ${report?.pageLimit===10?'selected':''}>10 pages · wider scan</option></select><span class="country-note">Public pages only · no login or contact details collected</span></div><div class="website-intelligence-examples"><span>Try a public site:</span><button class="tag" type="button" data-intel-example="https://example.com">Example.com</button><small>Demo placeholder — use a real business URL to get a real report.</small></div><div id="websiteIntelligenceProgress" aria-live="polite"></div></form>
+    ${report?websiteIntelligenceReportMarkup(report):'<div class="website-intelligence-empty"><div class="intel-empty-mark">✦</div><h2>Your report will appear here</h2><p>Enter a public website above. LeadSense will check a small number of pages and link each observation to its source.</p></div>'}
+    <p class="source-note website-intelligence-disclaimer">Website signals are not proof of poor quality or buying intent. The scan does not run JavaScript, inspect private pages, or measure Core Web Vitals. Reports are not saved to your account and stay in this browser session only.</p>
+  </section>`;
+};
+
+function websiteIntelligenceReportMarkup(report){
+  const findings = Array.isArray(report.findings) ? report.findings : [];
+  const needsReview = findings.filter(item=>['finding','review'].includes(item.status));
+  const opportunities = Array.isArray(report.opportunities) ? report.opportunities : [];
+  const pages = Array.isArray(report.pages) ? report.pages : [];
+  const statusLabel = status => status==='clear'?'Looks okay':status==='finding'?'Found a signal':status==='review'?'Check this':'Not checked';
+  const cards = findings.map((item,index)=>`<article class="intel-signal-card"><div class="intel-signal-top"><span class="website-scan-status ${esc(item.status)}">${esc(statusLabel(item.status))}</span><span class="intel-category">${esc(item.category||'site')}</span><span class="intel-severity">${esc(item.severity||'info')} priority</span></div><h3>${esc(item.summary)}</h3>${item.evidence?`<p>${esc(item.evidence)}</p>`:''}<a href="${esc(item.sourceUrl||report.targetUrl)}" target="_blank" rel="noopener noreferrer">Open source page ↗</a></article>`).join('');
+  const suggestions = opportunities.map(item=>`<article class="intel-opportunity"><span class="intel-opportunity-icon">↗</span><div><span class="eyebrow">Possible service fit</span><h3>${esc(item.service)}</h3><p>${esc(item.why)}</p><small>Related checks: ${esc(item.evidenceIds.join(', '))}. Buying intent is unverified.</small></div></article>`).join('');
+  const technologies = Array.isArray(report.technologies)&&report.technologies.length?report.technologies.map(item=>`<span class="intel-tech-chip">${esc(item.name)} <small>${esc(item.evidence)}</small></span>`).join(''):'<p class="intel-muted">No common technology markers were detected in scanned HTML. This does not mean the site uses none.</p>';
+  const average = report.performance?.averageHtmlResponseMs;
+  const htmlKb = Number(report.performance?.htmlBytes||0)/1024;
+  return `<section class="website-intelligence-report" aria-live="polite"><div class="intel-report-heading"><div><span class="eyebrow">Scan report · ${esc(new Date(report.scannedAt).toLocaleString())}</span><h2>${esc(report.targetUrl)}</h2><p>${Number(report.pagesScanned)||0} of up to ${Number(report.pageLimit)||5} pages scanned · ${needsReview.length} signals to review</p></div><button class="soft-btn" type="button" data-intel-new-scan>New scan</button></div>
+    <div class="intel-summary-grid"><div class="panel intel-summary-card"><span>Pages checked</span><b>${Number(report.pagesScanned)||0}</b><small>Maximum ${Number(report.pageLimit)||5}</small></div><div class="panel intel-summary-card"><span>Signals to review</span><b>${needsReview.length}</b><small>Evidence-linked observations</small></div><div class="panel intel-summary-card"><span>Avg. HTML response</span><b>${average==null?'—':`${Number(average)} ms`}</b><small>Not full page speed</small></div><div class="panel intel-summary-card"><span>HTML received</span><b>${htmlKb.toFixed(1)} KB</b><small>Does not include images or scripts</small></div></div>
+    ${opportunities.length?`<div class="intel-section-head"><div><span class="eyebrow">Independent ideas</span><h2>Services that may fit</h2><p>These are possible service matches for observed signals, not claims about the business.</p></div></div><div class="intel-opportunity-grid">${suggestions}</div>`:''}
+    <div class="intel-section-head"><div><span class="eyebrow">Observed evidence</span><h2>What the scan found</h2><p>Each item links to the page where it was observed.</p></div></div><div class="intel-signal-grid">${cards||'<div class="panel empty">No signals were returned for this scan.</div>'}</div>
+    <div class="intel-section-head"><div><span class="eyebrow">Site context</span><h2>Technology markers</h2><p>These are hints in page HTML, not verified software inventory.</p></div></div><div class="intel-tech-list">${technologies}</div>
+    <details class="intel-pages"><summary>Pages scanned (${pages.length})</summary><div>${pages.map(page=>`<a href="${esc(page.url)}" target="_blank" rel="noopener noreferrer"><b>${esc(page.title||page.url)}</b><small>${esc(page.url)} · HTTP ${Number(page.status)||0} · ${Number(page.responseMs)||0} ms</small></a>`).join('')}</div></details>
+    <div class="intel-limitations"><b>Read this before using the report</b><p>${esc(report.notice||'This scan can miss issues and cannot show buying intent.')}</p></div></section>`;
+}
+
+document.addEventListener('submit',async event=>{
+  if(event.target?.id!=='websiteIntelligenceForm')return;
+  event.preventDefault();
+  if(websiteIntelligenceBusy)return;
+  const url=$('#websiteIntelligenceUrl')?.value.trim();
+  if(!url){toast('Enter a public website address first.');return}
+  websiteIntelligenceBusy=true;
+  websiteIntelligenceResult=null;
+  document.querySelector('.website-intelligence-report')?.remove();
+  const button=event.target.querySelector('button[type="submit"]');
+  const progress=$('#websiteIntelligenceProgress');
+  if(button){button.disabled=true;button.innerHTML='<span class="intel-spinner"></span> Scanning…'}
+  if(progress)progress.innerHTML='<div class="website-scan-loading"><i></i> Checking the home page and selected internal pages…</div>';
+  try{
+    websiteIntelligenceResult=await apiRequest('/api/website-intelligence',{method:'POST',body:JSON.stringify({url,pageLimit:Number($('#websiteIntelligencePageLimit')?.value||5)})});
+    websiteIntelligenceBusy=false;
+    render();
+    window.scrollTo({top:0,behavior:'smooth'});
+  }catch(error){
+    websiteIntelligenceBusy=false;
+    if(progress)progress.innerHTML=`<div class="website-scan-error" role="alert">${esc(error.message)}</div>`;
+    if(button){button.disabled=false;button.innerHTML='Scan website <span aria-hidden="true">↗</span>'}
+  }
+});
+document.addEventListener('click',event=>{
+  const example=event.target.closest('[data-intel-example]');
+  if(example){const input=$('#websiteIntelligenceUrl');if(input){input.value=example.dataset.intelExample;input.focus()}}
+  if(event.target.closest('[data-intel-new-scan]')){websiteIntelligenceResult=null;render();$('#websiteIntelligenceUrl')?.focus()}
+});
 window.loadBackendData();
