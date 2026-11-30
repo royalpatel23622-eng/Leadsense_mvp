@@ -4,7 +4,8 @@
 
 - Supabase secret/service-role and YouTube API keys are read only by `server.mjs`; do not expose them in browser assets.
 - Database tables are used through the server. RLS is enabled, browser roles have no direct grants to server-owned workspace tables, and server queries scope user records by authenticated ID.
-- Creator evidence and contact routes are user-entered. LeadSense does not crawl or verify external pages.
+- Creator evidence and contact routes are user-entered. Website scanning is available only from an owned CRM prospect and never changes creator records or marks evidence verified.
+- The website scanner blocks private/reserved IPv4 and non-global IPv6, resolves and pins each request to an approved public address, revalidates redirects, rejects credentials and non-standard ports, caps redirects/pages/bytes/time, and does not execute JavaScript or forward cookies.
 - The `create_app_user_profile()` SECURITY DEFINER routine is an internal `auth.users` trigger only; migration 007 revokes execute rights from Supabase API roles while keeping the trigger.
 - API errors are returned as short messages; secrets and session tokens must not be added to logs.
 

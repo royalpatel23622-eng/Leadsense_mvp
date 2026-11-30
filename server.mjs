@@ -11,6 +11,7 @@ import { dedupeChannelsById, describeFilterMisses, filterByDeclaredCountry, filt
 import { isShortDurationCandidate } from './lib/youtube-metadata.mjs';
 import { attachProvenance } from './lib/creator-provenance.mjs';
 import { classifyCreatorEvidence } from './lib/creator-evidence.mjs';
+import { scanWebsite as scanPublicWebsite } from './lib/website-intelligence.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.join(ROOT, 'outputs');
@@ -97,6 +98,7 @@ function rateLimitPolicy(pathname) {
   if (pathname === '/api/auth/signup') return { bucket: 'auth-signup', limit: AUTH_SIGNUP_RATE_LIMIT };
   if (pathname === '/api/youtube/search') return { bucket: 'youtube-search', limit: YOUTUBE_SEARCH_RATE_LIMIT };
   if (pathname === '/api/youtube/inspect') return { bucket: 'youtube-inspect', limit: YOUTUBE_INSPECT_RATE_LIMIT };
+  if (/^\/api\/prospects\/[0-9a-f-]{36}\/website-scan$/i.test(pathname)) return { bucket: 'website-scan', limit: 3 };
   return { bucket: 'api', limit: RATE_LIMIT };
 }
 
@@ -766,7 +768,7 @@ function savedSearchFilters(input) {
   return { service, searchTerms, minSubscribers: min, maxSubscribers: max, declaredCountries: [...new Set(declaredCountries)], requestedCount, includeUnknownSubscribers: input.includeUnknownSubscribers !== false };
 }
 
-async function handleApi(req, res, url) {
+async function handleApi(req, res, url, services = {}) {
   const pathname = url.pathname;
   const method = req.method || 'GET';
   if (!await withinRateLimit(req, res, pathname)) return;
@@ -1061,6 +1063,17 @@ async function handleApi(req, res, url) {
     const rows = await dbRequest('external_prospects', { method: 'POST', body: row, prefer: 'return=representation' });
     return send(res, 201, rows?.[0] || null);
   }
+  const websiteScanMatch = pathname.match(/^\/api\/prospects\/([0-9a-f-]{36})\/website-scan$/i);
+  if (websiteScanMatch && method === 'POST') {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(websiteScanMatch[1])) return safeError(res, 400, 'INVALID_ID', 'That prospect id is not valid.');
+    const rows = await dbRequest('external_prospects', { query: new URLSearchParams({ select: 'id,business_name,website', id: `eq.${websiteScanMatch[1]}`, user_id: `eq.${actor.id}`, limit: '1' }).toString() });
+    const prospect = rows?.[0];
+    if (!prospect) return safeError(res, 404, 'NOT_FOUND', 'That prospect could not be found in your workspace.');
+    if (!prospect.website) return safeError(res, 400, 'WEBSITE_REQUIRED', 'Add and save a public website address to this prospect first.');
+    const scan = services.scanWebsite || scanPublicWebsite;
+    const report = await scan(prospect.website);
+    return send(res, 200, { ...report, prospect: { id: prospect.id, name: prospect.business_name } });
+  }
   const prospectMatch = pathname.match(/^\/api\/prospects\/([0-9a-f-]{36})$/i);
   if (prospectMatch && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(prospectMatch[1])) return safeError(res, 400, 'INVALID_ID', 'That record id is not valid.');
   if (prospectMatch && method === 'PATCH') {
@@ -1142,14 +1155,14 @@ async function handleApi(req, res, url) {
   return safeError(res, 404, 'NOT_FOUND', 'This API route does not exist.');
 }
 
-async function handle(req, res) {
+async function handle(req, res, services = {}) {
   res.securityHeaders = securityHeadersFor(req);
   const host = req.headers.host || 'localhost';
   let url;
   try { url = new URL(req.url || '/', `http://${host}`); }
   catch { return safeError(res, 400, 'BAD_URL', 'That request URL is not valid.'); }
   try {
-    if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
+    if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url, services);
     if (req.method !== 'GET' && req.method !== 'HEAD') return safeError(res, 405, 'METHOD_NOT_ALLOWED', 'This page only accepts GET requests.');
     const requested = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname.slice(1));
     if (requested.includes('..') || requested.includes('\\') || requested.includes('/')) return safeError(res, 404, 'NOT_FOUND', 'This file was not found.');
@@ -1174,8 +1187,8 @@ async function handle(req, res) {
   }
 }
 
-export function createAppServer() {
-  const server = http.createServer(handle);
+export function createAppServer(services = {}) {
+  const server = http.createServer((req, res) => handle(req, res, services));
   server.headersTimeout = 15_000;
   server.requestTimeout = 20_000;
   return server;

@@ -106,6 +106,37 @@ test('discovery form submits exact filters, separates related candidates, and pr
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), JSON.stringify(overflow)).toBe(true);
 });
 
+test('CRM scans a saved public website and shows source-backed technical checks', async ({ page }) => {
+  const scanCalls = [];
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname === '/api/auth/session') return route.fulfill({ json: { authenticated: true, user: { id: 'user-1', email: 'test@example.com', role: 'member' } } });
+    if (url.pathname === '/api/health') return route.fulfill({ json: { ok: true, database: 'connected', youtube: 'configured' } });
+    if (url.pathname === '/api/prospects' && request.method() === 'GET') return route.fulfill({ json: [{ id: '22222222-2222-4222-8222-222222222222', business_name: 'Brightline Studio', category: 'Design studio', target_service: 'Website development', target_market: 'US', stage: 'Researching', notes: 'Independent prospect', website: 'https://brightline.example/' }] });
+    if (url.pathname === '/api/prospects/22222222-2222-4222-8222-222222222222/website-scan' && request.method() === 'POST') {
+      scanCalls.push(request.postDataJSON());
+      return route.fulfill({ json: { schemaVersion: 1, scannedAt: '2026-11-30T00:00:00Z', targetUrl: 'https://brightline.example/', pagesScanned: 1, findings: [{ id: 'meta_description', status: 'finding', summary: 'The home page does not include a meta description.', sourceUrl: 'https://brightline.example/', evidence: 'No description tag found.' }], pages: [{ url: 'https://brightline.example/', title: 'Brightline Studio' }], notice: 'This limited HTML scan shows visible technical signals.' } });
+    }
+    if (['/api/tasks', '/api/search-presets', '/api/searches'].includes(url.pathname)) return route.fulfill({ json: [] });
+    if (url.pathname === '/api/prospects/22222222-2222-4222-8222-222222222222' && request.method() === 'PATCH') return route.fulfill({ json: { id: '22222222-2222-4222-8222-222222222222', business_name: 'Brightline Studio', website: request.postDataJSON().website, notes: request.postDataJSON().notes } });
+    return route.fulfill({ status: 404, json: { error: { message: `Unexpected API route ${url.pathname}` } } });
+  });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(baseUrl);
+  await page.locator('[data-view="crm"]').click();
+  await page.locator('[data-prospect="Brightline Studio"]').click();
+  await page.locator('[data-scan-website]').click();
+  await expect(page.locator('#websiteScanReport')).toContainText('The home page does not include a meta description.');
+  await expect(page.locator('#websiteScanReport a[href="https://brightline.example/"]').first()).toBeVisible();
+  expect(scanCalls).toHaveLength(1);
+  expect(scanCalls[0]).toEqual({});
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
 test('mobile login gate works under CSP and uses the animated single-column layout', async ({ page }) => {
   let loggedIn = false;
   await page.setViewportSize({ width: 390, height: 844 });

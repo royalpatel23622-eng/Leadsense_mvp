@@ -29,7 +29,63 @@ window.saved = function(){return `<section class="page">${pageTitle('Reusable se
 window.saveSearch = function(){const query=$('#creatorQuery')?.value.trim();if(!query){toast('Enter a search phrase first.');$('#creatorQuery')?.focus();return}modal('Save this search','We save the search words and filters, not the YouTube results.',`<div class="field full"><label>Name</label><input name="name" required value="${esc(query.slice(0,70))}"></div><div class="field full"><label>Search phrase</label><input name="query" readonly value="${esc(query)}"></div>`,`Save search`,async d=>{const row={name:d.name,query,region_code:$('#regionFilter')?.value||'US',declared_country_code:$('#countryFilter')?.value&&$('#countryFilter').value!=='all'&&$('#countryFilter').value!=='unknown'?$('#countryFilter').value:null,country_unknown_only:$('#countryFilter')?.value==='unknown',topic:$('#nicheFilter')?.value||null,include_unknown:$('#includeUnknown')?.checked!==false,exclude_declared_india:false};if(backendState==='connected'){try{searchPresets.unshift(await apiRequest('/api/search-presets',{method:'POST',body:JSON.stringify(row)}));toast('Search saved')}catch(error){toast(error.message);return}}else{toast('Database unavailable. Your search was not saved.');return}render()})};
 window.runPreset=function(i){const p=searchPresets[i];if(!p)return;setView('discover');setTimeout(()=>{const input=$('#creatorQuery');if(input)input.value=p.query;if($('#regionFilter'))$('#regionFilter').value=p.region_code||'US';if($('#countryFilter'))$('#countryFilter').value=p.country_unknown_only?'unknown':(p.declared_country_code||'all');if($('#includeUnknown'))$('#includeUnknown').checked=p.include_unknown!==false;window.runDiscovery()},30)};
 window.removePreset=async function(id){const p=searchPresets.find(x=>String(x.id||searchPresets.indexOf(x))===String(id));if(!p)return;if(backendState==='connected'&&p.id){try{await apiRequest(`/api/search-presets/${p.id}`,{method:'DELETE'})}catch(e){toast(e.message);return}}if(backendState!=='connected'){toast('Database unavailable. Saved searches cannot be changed right now.');return}searchPresets=searchPresets.filter(x=>x!==p);render();toast('Saved search removed')};
+
+window.openProspect = function(name) {
+  const p = prospects.find(item => item.name === name);
+  if (!p) return;
+  modal(esc(p.name), 'Review your notes or scan this saved business website.', `<div class="field full"><label>Research notes</label><textarea name="notes" maxlength="5000">${esc(p.evidence || '')}</textarea></div><div class="field"><label>Business website</label><input name="website" type="url" value="${esc(p.website || '')}"></div><div class="field"><label>Service you offer</label><input name="service" value="${esc(p.service || '')}"></div><div class="field full"><label>Pipeline stage</label><select name="stage">${['New Prospect','Researching','Qualified','Contact Ready','Contacted','Follow-up','Interested','Negotiation','Won','Lost'].map(stage => `<option ${p.stage === stage ? 'selected' : ''}>${stage}</option>`).join('')}</select></div>`, 'Save changes', async data => {
+    const changes = { stage: data.stage, notes: data.notes || '', website: data.website || null, target_service: data.service || null };
+    try {
+      const saved = await apiRequest(`/api/prospects/${p.id}`, { method: 'PATCH', body: JSON.stringify(changes) });
+      Object.assign(p, mapProspect(saved));
+      toast('Changes saved');
+      render();
+    } catch (error) { toast(error.message); }
+  });
+  const form = document.querySelector('#modalForm');
+  const actions = form?.querySelector('.modal-actions');
+  if (!form || !actions) return;
+  const scanPanel = document.createElement('section');
+  scanPanel.className = 'website-scan-panel';
+  scanPanel.innerHTML = `<div class="website-scan-intro"><div><b>Website scan</b><small>${p.website ? 'Checks up to five public pages from the saved address.' : 'Add and save a website address first.'}</small></div><button class="soft-btn" type="button" data-scan-website="${esc(p.id || '')}" ${p.id && p.website && backendState === 'connected' ? '' : 'disabled'}>Scan website ↗</button></div><div id="websiteScanReport" aria-live="polite"></div><p class="website-scan-note">Findings are page signals to review. They do not prove poor quality or that the business will buy. The scan does not measure speed, run page scripts, or collect contact details.</p>`;
+  actions.before(scanPanel);
+};
+
+const openProspectWithWebsiteScan = window.openProspect;
+
+function websiteScanMarkup(report) {
+  const findings = Array.isArray(report?.findings) ? report.findings : [];
+  const pages = Array.isArray(report?.pages) ? report.pages : [];
+  const statusLabel = status => ({ finding: 'Review', clear: 'Found', not_checked: 'Not checked' })[status] || 'Not checked';
+  return `<div class="website-scan-result"><div class="website-scan-meta">Scanned ${Number(report.pagesScanned) || 0} page(s) · ${esc(new Date(report.scannedAt).toLocaleString())}</div><ul>${findings.map(item => `<li><span class="website-scan-status ${esc(item.status)}">${statusLabel(item.status)}</span><div><b>${esc(item.summary)}</b>${item.evidence ? `<small>${esc(item.evidence)}</small>` : ''}${item.sourceUrl ? `<a href="${esc(item.sourceUrl)}" target="_blank" rel="noopener noreferrer">Open page ↗</a>` : ''}</div></li>`).join('')}</ul><details><summary>Pages scanned (${pages.length})</summary>${pages.map(page => `<a class="website-scan-page" href="${esc(page.url)}" target="_blank" rel="noopener noreferrer">${esc(page.title || page.url)} ↗</a>`).join('')}</details><small class="website-scan-note">${esc(report.notice || '')}</small></div>`;
+}
+
+document.addEventListener('click', async event => {
+  const button = event.target.closest('[data-scan-website]');
+  if (!button) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  const prospectId = button.dataset.scanWebsite;
+  const reportRoot = document.querySelector('#websiteScanReport');
+  button.disabled = true;
+  button.textContent = 'Checking pages…';
+  if (reportRoot) reportRoot.innerHTML = '<div class="website-scan-loading"><i></i> Checking the public home page and a few key pages…</div>';
+  try {
+    const report = await apiRequest(`/api/prospects/${prospectId}/website-scan`, { method: 'POST', body: '{}' });
+    if (reportRoot) reportRoot.innerHTML = websiteScanMarkup(report);
+  } catch (error) {
+    if (reportRoot) reportRoot.innerHTML = `<div class="website-scan-error">${esc(error.message)}</div>`;
+  } finally {
+    if (button.isConnected) { button.disabled = false; button.textContent = 'Scan again ↗'; }
+  }
+}, true);
+
+const websiteScanStyle = document.createElement('style');
+websiteScanStyle.textContent = `.website-scan-panel{grid-column:1/-1;padding:15px;border:1px solid #eae8ef;border-radius:16px;background:linear-gradient(130deg,#f8f8ff,#f1fbf6)}.website-scan-intro{display:flex;align-items:center;justify-content:space-between;gap:12px}.website-scan-intro>div{display:grid;gap:4px}.website-scan-intro small,.website-scan-note,.website-scan-meta{font-size:11px;color:#777781;line-height:1.5}.website-scan-note{display:block;margin:10px 0 0}.website-scan-result{margin-top:12px}.website-scan-meta{margin-bottom:8px}.website-scan-result ul{list-style:none;margin:0;padding:0;display:grid;gap:7px}.website-scan-result li{display:flex;align-items:flex-start;gap:9px;padding:10px;background:#fff;border:1px solid #eeedf1;border-radius:11px}.website-scan-result li>div{min-width:0;display:grid;gap:4px}.website-scan-result li b{font-size:12px;line-height:1.4}.website-scan-result li small,.website-scan-result li a{font-size:10px;color:#74747e;overflow-wrap:anywhere}.website-scan-status{font-size:9px;font-weight:700;padding:4px 7px;border-radius:99px;background:#f1f1f3;white-space:nowrap}.website-scan-status.finding{background:#fff0e9;color:#a44729}.website-scan-status.clear{background:#e9f7ef;color:#28774f}.website-scan-loading{display:flex;align-items:center;gap:9px;padding:12px 0;font-size:12px;color:#686874}.website-scan-loading i{width:15px;height:15px;border:2px solid #d9d8eb;border-top-color:#416cf6;border-radius:50%;animation:website-scan-spin .7s linear infinite}@keyframes website-scan-spin{to{transform:rotate(360deg)}}.website-scan-error{margin-top:10px;padding:10px;border-radius:10px;background:#fff0e9;color:#9b442a;font-size:12px}.website-scan-result details{margin-top:10px}.website-scan-result summary{cursor:pointer;font-size:11px;font-weight:600}.website-scan-page{display:block;margin-top:7px;font-size:11px;overflow-wrap:anywhere}.website-scan-intro button:disabled{opacity:.55;cursor:not-allowed}@media(max-width:560px){.website-scan-intro{align-items:flex-start;flex-direction:column}.website-scan-result li{flex-direction:column;gap:5px}}`;
+document.head.append(websiteScanStyle);
 window.openProspect=function(name){const p=prospects.find(x=>x.name===name);if(!p)return;modal(esc(p.name),'Your independent research and next step.',`<div class="field full"><label>Research notes</label><textarea name="notes">${esc(p.evidence||'')}</textarea></div><div class="field"><label>Business website</label><input name="website" type="url" value="${esc(p.website||'')}"></div><div class="field"><label>Service you offer</label><input name="service" value="${esc(p.service||'')}"></div><div class="field full"><label>Pipeline stage</label><select name="stage">${['New Prospect','Researching','Qualified','Contact Ready','Contacted','Follow-up','Interested','Negotiation','Won','Lost'].map(s=>`<option ${p.stage===s?'selected':''}>${s}</option>`).join('')}</select></div>`,`Save changes`,async d=>{const before={stage:p.stage,evidence:p.evidence,website:p.website,service:p.service};p.stage=d.stage;p.evidence=d.notes||'';p.website=d.website||'';p.service=d.service||'';if(backendState==='connected'&&p.id){try{const row=await apiRequest(`/api/prospects/${p.id}`,{method:'PATCH',body:JSON.stringify({stage:p.stage,notes:p.evidence,website:p.website||null,target_service:p.service})});Object.assign(p,mapProspect(row));toast('Changes saved')}catch(error){Object.assign(p,before);toast(error.message);return}}else{Object.assign(p,before);toast('Database unavailable. Changes were not saved.');return}render()})};
+
+window.openProspect = openProspectWithWebsiteScan;
 
 const originalClickHandler=document.addEventListener.bind(document);document.addEventListener('click',e=>{const act=e.target.closest('[data-action]')?.dataset.action;if(act==='saveSearch'){e.stopImmediatePropagation();saveSearch()}else if(act==='loadMore'){e.stopImmediatePropagation();if(nextPageToken)window.runDiscovery(nextPageToken,true)}else if(act==='cancelSearch'){e.stopImmediatePropagation();cancelDiscovery()}else if(act==='addTask'){e.stopImmediatePropagation();addTask()}else if(act==='newProspect'){e.stopImmediatePropagation();newProspect()}else if(act==='removePreset'){e.stopImmediatePropagation();removePreset(e.target.closest('[data-remove-preset]')?.dataset.removePreset)}},true);
 

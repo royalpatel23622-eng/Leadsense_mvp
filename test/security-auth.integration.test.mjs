@@ -22,6 +22,7 @@ let rateLimitFail = false;
 let rows = [];
 let taskRows = [];
 let upstreamCalls = [];
+let websiteScanCalls = [];
 
 function response(data, status = 200, headers = {}) {
   return new Response(data == null ? null : JSON.stringify(data), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -89,7 +90,10 @@ globalThis.fetch = async (input, init = {}) => {
 
 before(async () => {
   ({ createAppServer, securityHeadersFor, getClientIp } = await import('../server.mjs'));
-  server = createAppServer();
+  server = createAppServer({ scanWebsite: async website => {
+    websiteScanCalls.push(website);
+    return { schemaVersion: 1, targetUrl: website, pagesScanned: 1, findings: [] };
+  } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
@@ -98,7 +102,7 @@ after(async () => {
   globalThis.fetch = originalFetch;
 });
 
-function reset() { rows = []; taskRows = []; upstreamCalls = []; revocationFail = false; rateLimitFail = false; }
+function reset() { rows = []; taskRows = []; upstreamCalls = []; websiteScanCalls = []; revocationFail = false; rateLimitFail = false; }
 
 test('signup validates its inputs and login sets secure server-managed session cookies', async () => {
   reset();
@@ -232,6 +236,28 @@ test('cross-owner prospect update returns not found and leaves the other owner r
   const response = await originalFetch(`${baseUrl}/api/prospects/${prospectId}`, { method: 'PATCH', headers: { cookie: 'leadsense_at=valid-access', 'content-type': 'application/json' }, body: JSON.stringify({ notes: 'steal' }) });
   assert.equal(response.status, 404);
   assert.equal(rows[0].notes, '');
+});
+
+test('website scan uses only the signed-in owner prospect website and never scans another account record', async () => {
+  reset();
+  rows = [{ id: prospectId, user_id: userId, business_name: 'Studio Alpha', website: 'https://studio.example/' }];
+  const scan = await originalFetch(`${baseUrl}/api/prospects/${prospectId}/website-scan`, { method: 'POST', headers: { cookie: 'leadsense_at=valid-access', origin: baseUrl, 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(scan.status, 200);
+  assert.equal((await scan.json()).targetUrl, 'https://studio.example/');
+  assert.deepEqual(websiteScanCalls, ['https://studio.example/']);
+
+  rows = [{ id: prospectId, user_id: otherUserId, business_name: 'Private studio', website: 'https://private.example/' }];
+  const denied = await originalFetch(`${baseUrl}/api/prospects/${prospectId}/website-scan`, { method: 'POST', headers: { cookie: 'leadsense_at=valid-access', origin: baseUrl, 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(denied.status, 404);
+  assert.equal(websiteScanCalls.length, 1);
+
+  rows = [{ id: prospectId, user_id: userId, business_name: 'Studio without a site', website: null }];
+  const missingWebsite = await originalFetch(`${baseUrl}/api/prospects/${prospectId}/website-scan`, { method: 'POST', headers: { cookie: 'leadsense_at=valid-access', origin: baseUrl, 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(missingWebsite.status, 400);
+  assert.equal((await missingWebsite.json()).error.code, 'WEBSITE_REQUIRED');
+  assert.equal(websiteScanCalls.length, 1);
+  const dbCall = upstreamCalls.find(call => call.url.pathname.endsWith('/external_prospects'));
+  assert.equal(dbCall.url.searchParams.get('user_id'), `eq.${userId}`);
 });
 
 test('task create, update and delete are scoped to the signed-in user', async () => {
