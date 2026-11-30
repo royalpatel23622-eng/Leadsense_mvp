@@ -96,6 +96,10 @@ test('intelligence report groups observed SEO, accessibility, technology and ser
   assert.ok(report.technologies.some(item => item.name === 'Google Analytics'));
   assert.ok(report.opportunities.some(item => item.id === 'accessibility_review'));
   assert.ok(report.opportunities.every(item => /Unverified/.test(item.intent)));
+  assert.ok(Number.isFinite(report.siteOpportunityScore));
+  assert.ok(report.opportunities.every(item => Number.isFinite(item.score) && item.score >= 0 && item.score <= 100));
+  assert.ok(report.opportunities.every(item => item.scoreDimensions.problemSeverity && item.scoreDimensions.evidenceConfidence && item.scoreDimensions.serviceRelevance && item.scoreDimensions.scopeOfImpact));
+  assert.deepEqual(report.opportunities.map(item => item.score), [...report.opportunities.map(item => item.score)].sort((a, b) => b - a));
   assert.ok(report.findings.every(item => item.sourceUrl));
 });
 

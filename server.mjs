@@ -56,7 +56,7 @@ const securityHeaders = {
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://yt3.ggpht.com https://yt3.googleusercontent.com https://lh3.googleusercontent.com https://developers.google.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://yt3.ggpht.com https://yt3.googleusercontent.com https://lh3.googleusercontent.com https://developers.google.com; connect-src 'self' http://127.0.0.1:11434 http://localhost:11434; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
 
 export function securityHeadersFor(req) {

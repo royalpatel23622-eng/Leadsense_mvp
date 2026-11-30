@@ -2,9 +2,11 @@
 
 ## Status
 
-LeadSense includes **Website Intelligence** as a separate page in the existing application frontend, plus the original bounded scan action on a saved CRM prospect. The separate page can inspect up to 5 or 10 selected same-site public HTML pages. It reports source-linked SEO metadata, headings, mobile viewport, image alternative text, link names, form labels, contact/CTA signals, selected-page HTTP errors, common response security headers, technology markers, and approximate HTML response timing and byte counts. It groups some signals into possible freelancer service matches. It does not claim that a site is poor or that a business will buy.
+LeadSense includes **Website Intelligence** as a separate page in the existing application frontend, plus the bounded scan action on a saved CRM prospect. The separate page can inspect up to 5 or 10 selected same-site public HTML pages. It reports source-linked SEO metadata, headings, mobile viewport, image alternative text, link names, form labels, contact/CTA signals, selected-page HTTP errors, common response security headers, technology markers, and approximate HTML response timing and byte counts. It groups observed signals into possible freelancer services and assigns a transparent evidence/service-fit score. It does not claim that a site is poor or that a business will buy.
 
-Reports are returned to the signed-in user for review and are not stored as verified evidence or scan history. The scanner does not execute JavaScript, download images, collect emails or phone numbers, inspect YouTube creator sites, measure full page speed/Core Web Vitals, run Lighthouse, or capture screenshots. The independent CRM remains separate from YouTube-derived data. LeadSense's current Node service and original UI remain in place; the Python runtime, Ollama integrations, database, PDF generator, and standalone WebSignal frontend have not been added.
+Reports are returned to the signed-in user for review and are not stored as verified evidence or scan history. The scan and scores are deterministic. After a scan, the user can explicitly ask Ollama installed on their own computer to group findings and draft plain-language next steps. Only a compact list of scanner findings and service suggestions is sent to local Ollama; raw HTML and page text are not sent. Chrome may ask for permission to connect to loopback, and Ollama must allow the LeadSense origin through `OLLAMA_ORIGINS`. AI text is shown as interpretation, not evidence.
+
+The scanner does not execute site JavaScript, download images, collect emails or phone numbers, inspect YouTube creator sites, measure full page speed/Core Web Vitals, run Lighthouse, or capture screenshots. This is a focused Node implementation of the original tool's report ideas; it does not yet include every WebSignal analyzer, screenshot marker, saved scan history, PDF export, or 15-section report. The independent CRM remains separate from YouTube-derived data. LeadSense's current Node service and original UI remain in place; the Python runtime and standalone WebSignal frontend have not been added.
 
 ## Boundary
 
@@ -29,7 +31,7 @@ scanWebsite(url) => Promise<{
 }>
 ```
 
-The implementation reports observable page signals, not a universal quality or purchase-intent score. A scan does not prove that a contact route is absent; it reports only what it found within the pages inspected. Each result names its source URL and scan time.
+The score follows the original WebSignal weighting idea: problem severity (30%), evidence strength (30%), service relevance (25%), and scan scope (15%). Because this Node scanner checks fewer signal types than the original Python engine, the score ranks only findings in this scan; it is not a universal website quality or purchase-intent score. A scan does not prove that a contact route is absent; it reports only what it found within the pages inspected. Each result names its source URL and scan time.
 
 ## Integration path
 
@@ -37,6 +39,7 @@ The implementation reports observable page signals, not a universal quality or p
 2. If reports become persistent, create a separate user-owned report table only after retention, deletion, re-scan, and source-provenance behavior are defined.
 3. Add checks only when their evidence can be observed without executing site code or inventing a metric. Mark incomplete checks as not checked and heuristic signals as review.
 4. Keep the scanner's page, byte, redirect, request-time, DNS, and per-IP scan limits in place and add tests for any change.
+5. Keep local Ollama opt-in per report, do not send raw HTML, and validate model IDs against the deterministic findings before rendering AI output.
 
 ## Security and operations requirements
 
