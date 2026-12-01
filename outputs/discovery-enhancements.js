@@ -63,7 +63,7 @@ function mount() {
       const filters = data.filters;
       const aiNotice = box.querySelector('#aiInterpretNotice');
       if (aiNotice) aiNotice.textContent = data.aiStatus === 'ready'
-        ? `AI draft (${data.provider || 'Groq'}). Review each filter before searching.`
+        ? `AI draft. Review each filter before searching.`
         : data.aiNotice || 'Built-in text helper draft. Review each filter before searching.';
       output.hidden = false;
       box.querySelector('#serviceFilter').value = filters.service || '';
@@ -76,7 +76,7 @@ function mount() {
       const unsupported = box.querySelector('#unsupportedSearchNeeds');
       const requestedAnalysis = /declin(?:e|ing)|weak engagement|average views|upload frequency|inconsistent uploads|growth|stagnat/i.test(query);
       unsupported.hidden = !requestedAnalysis;
-      unsupported.textContent = requestedAnalysis ? 'Performance trends, engagement ratings, and opportunity scores are not calculated from YouTube API data. The results will show the public channel details so you can review them yourself.' : '';
+      unsupported.textContent = requestedAnalysis ? 'Performance trends, engagement ratings, and opportunity scores are not available in public channel details. Review the results yourself.' : '';
       statusButton.textContent = 'Filters ready';
     } catch (error) {
       window.toast?.(error.message);
