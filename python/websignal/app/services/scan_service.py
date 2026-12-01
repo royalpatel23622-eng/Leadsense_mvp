@@ -5,10 +5,10 @@ import asyncio
 import dataclasses
 import logging
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 
 from app.ai.service import AIResult, run_ai_analysis, run_ai_features
 from app.ai.groq import current_owner_id
@@ -28,6 +28,10 @@ ACTIVE = ("queued", "running")
 
 
 class ConflictError(Exception):
+    pass
+
+
+class ScanQuotaExceeded(Exception):
     pass
 
 
@@ -56,6 +60,14 @@ class ScanService:
                 existing = db.scalar(select(Scan).where(Scan.owner_id == owner_id, Scan.idempotency_key == idempotency_key))
                 if existing:
                     return existing
+            if db.get_bind().dialect.name == "postgresql":
+                # Serialize only quota checks for the same account so concurrent
+                # requests cannot all pass the daily cap before any insert commits.
+                db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:owner_id))"), {"owner_id": owner_id})
+            cutoff = _now() - timedelta(days=1)
+            recent_count = db.scalar(select(func.count()).select_from(Scan).where(Scan.owner_id == owner_id, Scan.created_at >= cutoff)) or 0
+            if recent_count >= self.s.max_scans_per_user_per_day:
+                raise ScanQuotaExceeded("The daily website scan limit has been reached. Try again tomorrow.")
             site = db.scalar(select(Website).where(Website.domain == key))
             if site is None:
                 site = Website(domain=key, base_url=target.url)

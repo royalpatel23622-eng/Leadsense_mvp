@@ -66,7 +66,7 @@ def create_app(settings: Settings | None = None, ai_provider=None) -> FastAPI:
                 from fastapi.responses import JSONResponse
                 return JSONResponse({"detail": "Not found"}, status_code=404)
             owner_id = request.headers.get("x-leadsense-user-id", "")
-            if not re.fullmatch(r"[0-9a-fA-F-]{36}", owner_id):
+            if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}", owner_id):
                 from fastapi.responses import JSONResponse
                 return JSONResponse({"detail": "Not found"}, status_code=404)
             request.state.owner_id = owner_id.lower()

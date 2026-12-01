@@ -40,8 +40,16 @@ const YOUTUBE_KEY = process.env.YOUTUBE_API_KEY || '';
 const AI_PROVIDER = String(process.env.AI_PROVIDER || 'groq').trim().toLowerCase();
 const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
 const GROQ_MODEL = process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL;
-const WEBSIGNAL_SERVICE_VALUE = String(process.env.WEBSIGNAL_SERVICE_URL || '').replace(/\/+$/, '');
+const WEBSIGNAL_SERVICE_VALUE = String(process.env.WEBSIGNAL_SERVICE_URL || '').trim().replace(/\/+$/, '');
 const WEBSIGNAL_SERVICE_URL = WEBSIGNAL_SERVICE_VALUE && !/^https?:\/\//i.test(WEBSIGNAL_SERVICE_VALUE) ? `http://${WEBSIGNAL_SERVICE_VALUE}` : WEBSIGNAL_SERVICE_VALUE;
+export function isValidWebSignalServiceUrl(value, production = process.env.NODE_ENV === 'production') {
+  try {
+    const url = new URL(value);
+    const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const publicHost = !isIP(hostname) && hostname !== 'localhost' && !hostname.endsWith('.localhost') && !hostname.endsWith('.local');
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash && (!production || (url.protocol === 'https:' && publicHost));
+  } catch { return false; }
+}
 const WEBSIGNAL_INTERNAL_TOKEN = process.env.WEBSIGNAL_INTERNAL_TOKEN || '';
 const AI_TIMEOUT_SECONDS = Math.max(5, Math.min(120, Number(process.env.AI_TIMEOUT_SECONDS || 45)));
 const AI_MAX_RETRIES = Math.max(0, Math.min(2, Number(process.env.AI_MAX_RETRIES ?? 1)));
@@ -59,6 +67,7 @@ const AUTH_LOGIN_RATE_LIMIT = Math.max(1, Math.min(100, Number(process.env.API_A
 const AUTH_SIGNUP_RATE_LIMIT = Math.max(1, Math.min(100, Number(process.env.API_AUTH_SIGNUP_RATE_LIMIT || 5)));
 const YOUTUBE_SEARCH_RATE_LIMIT = Math.max(1, Math.min(100, Number(process.env.API_YOUTUBE_SEARCH_RATE_LIMIT || 12)));
 const YOUTUBE_INSPECT_RATE_LIMIT = Math.max(1, Math.min(100, Number(process.env.API_YOUTUBE_INSPECT_RATE_LIMIT || 12)));
+const WEBSIGNAL_SCAN_RATE_LIMIT = Math.max(1, Math.min(20, Number(process.env.API_WEBSIGNAL_SCAN_RATE_LIMIT || 3)));
 const YOUTUBE_OPERATION_TIMEOUT_MS = Math.max(10_000, Math.min(60_000, Number(process.env.YOUTUBE_OPERATION_TIMEOUT_MS || 25_000)));
 const LIMIT_WINDOW_MS = 60_000;
 const ipBuckets = new Map();
@@ -110,11 +119,12 @@ export function getClientIp(req) {
   return isIP(candidate) ? candidate : socketIp;
 }
 
-function rateLimitPolicy(pathname) {
+function rateLimitPolicy(pathname, method) {
   if (pathname === '/api/auth/login') return { bucket: 'auth-login', limit: AUTH_LOGIN_RATE_LIMIT };
   if (pathname === '/api/auth/signup') return { bucket: 'auth-signup', limit: AUTH_SIGNUP_RATE_LIMIT };
   if (pathname === '/api/youtube/search') return { bucket: 'youtube-search', limit: YOUTUBE_SEARCH_RATE_LIMIT };
   if (pathname === '/api/youtube/inspect') return { bucket: 'youtube-inspect', limit: YOUTUBE_INSPECT_RATE_LIMIT };
+  if (method === 'POST' && pathname === '/api/websignal/scans') return { bucket: 'websignal-scans', limit: WEBSIGNAL_SCAN_RATE_LIMIT };
   if (pathname === '/api/search/interpret') return { bucket: 'ai-youtube-interpret', limit: 12 };
   if (/^\/api\/prospects\/[0-9a-f-]{36}\/website-scan$/i.test(pathname)) return { bucket: 'website-scan', limit: 3 };
   if (pathname === '/api/website-intelligence') return { bucket: 'website-intelligence', limit: 3 };
@@ -122,11 +132,11 @@ function rateLimitPolicy(pathname) {
   return { bucket: 'api', limit: RATE_LIMIT };
 }
 
-async function withinRateLimit(req, res, pathname) {
+async function withinRateLimit(req, res, pathname, method) {
   if (pathname === '/api/health') return true;
   const now = Date.now();
   const ip = getClientIp(req);
-  const policy = rateLimitPolicy(pathname);
+  const policy = rateLimitPolicy(pathname, method);
   const key = `${policy.bucket}:${ip}`;
   if (process.env.NODE_ENV === 'production') {
     if (!databaseConfigured()) {
@@ -294,10 +304,14 @@ async function currentUser(req, res) {
 
 async function websignalRequest(pathname, userId, { method = 'GET', body } = {}) {
   if (!WEBSIGNAL_SERVICE_URL || !WEBSIGNAL_INTERNAL_TOKEN) {
-    throw Object.assign(new Error('The WebSignal Python service is not configured. Add its private service URL and internal token to the server settings.'), { status: 503, code: 'WEBSIGNAL_NOT_CONFIGURED' });
+    throw Object.assign(new Error('The WebSignal service URL and shared token must be configured on the server.'), { status: 503, code: 'WEBSIGNAL_NOT_CONFIGURED' });
+  }
+  if (!isValidWebSignalServiceUrl(WEBSIGNAL_SERVICE_URL)) {
+    throw Object.assign(new Error('The WebSignal service URL must be a clean HTTPS URL in production.'), { status: 503, code: 'WEBSIGNAL_CONFIGURATION_INVALID' });
   }
   const response = await fetch(`${WEBSIGNAL_SERVICE_URL}${pathname}`, {
     method,
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${WEBSIGNAL_INTERNAL_TOKEN}`,
       'X-LeadSense-User-Id': userId,
@@ -305,7 +319,8 @@ async function websignalRequest(pathname, userId, { method = 'GET', body } = {})
       Accept: 'application/json',
     },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(15_000),
+    // Free Render web services may need close to a minute to wake from sleep.
+    signal: AbortSignal.timeout(75_000),
   });
   const text = await response.text();
   let data = null;
@@ -855,7 +870,7 @@ function savedSearchFilters(input) {
 async function handleApi(req, res, url, services = {}) {
   const pathname = url.pathname;
   const method = req.method || 'GET';
-  if (!await withinRateLimit(req, res, pathname)) return;
+  if (!await withinRateLimit(req, res, pathname, method)) return;
   if (['POST','PATCH','DELETE'].includes(method) && pathname !== '/api/internal/websignal/ai-usage' && !isSameOrigin(req)) return safeError(res, 403, 'ORIGIN_CHECK_FAILED', 'This request did not come from this app. Refresh the page and try again.');
 
   if (pathname === '/api/internal/websignal/ai-usage' && method === 'POST') {

@@ -60,6 +60,8 @@ services:
         value: 12
       - key: API_YOUTUBE_INSPECT_RATE_LIMIT
         value: 12
+      - key: API_WEBSIGNAL_SCAN_RATE_LIMIT
+        value: 3
       - key: USER_DAILY_SEARCH_LIMIT
         value: 10
       - key: USER_DAILY_ANALYSIS_LIMIT
@@ -68,18 +70,19 @@ services:
         value: 120
       - key: WEBSIGNAL_SERVICE_URL
         fromService:
-          type: pserv
+          type: web
           name: leadsense-websignal-python
-          property: hostport
+          envVarKey: RENDER_EXTERNAL_URL
       - fromGroup: leadsense-websignal-internal
 
-  - type: pserv
+  - type: web
     name: leadsense-websignal-python
     runtime: python
-    plan: starter
+    plan: free
     rootDir: python/websignal
     buildCommand: pip install -r requirements.txt && pytest -q
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
     autoDeployTrigger: commit
     envVars:
       - key: PORT
@@ -96,8 +99,13 @@ services:
       - key: GROQ_MODEL
         value: openai/gpt-oss-20b
       - key: LEADSENSE_QUOTA_SERVICE_URL
-        sync: false
+        fromService:
+          type: web
+          name: leadsense-mvp
+          envVarKey: RENDER_EXTERNAL_URL
       - key: USE_BROWSER
         value: false
       - key: ALLOW_PRIVATE_NETWORKS
         value: false
+      - key: MAX_SCANS_PER_USER_PER_DAY
+        value: 20

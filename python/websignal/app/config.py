@@ -73,6 +73,7 @@ class Settings:
     screenshots_dir: str = str(ROOT / "data" / "screenshots")
     # Server
     max_concurrent_scans: int = 2
+    max_scans_per_user_per_day: int = 20
     host: str = "127.0.0.1"
     port: int = 8000
     internal_token: str = ""
@@ -108,6 +109,7 @@ def load_settings() -> Settings:
         enable_lighthouse=_b("ENABLE_LIGHTHOUSE", d.enable_lighthouse),
         allow_private_networks=_b("ALLOW_PRIVATE_NETWORKS", d.allow_private_networks),
         max_concurrent_scans=max(1, _i("MAX_CONCURRENT_SCANS", d.max_concurrent_scans)),
+        max_scans_per_user_per_day=max(1, min(_i("MAX_SCANS_PER_USER_PER_DAY", d.max_scans_per_user_per_day), 1000)),
         screenshots_dir=os.environ.get("SCREENSHOTS_DIR", d.screenshots_dir),
         host=os.environ.get("HOST", d.host),
         port=_i("PORT", d.port),

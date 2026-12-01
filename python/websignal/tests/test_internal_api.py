@@ -41,6 +41,29 @@ def test_health_is_public_but_production_api_requires_internal_token(make_settin
     assert client.get("/api/ai/status").status_code == 404
 
 
+def test_public_service_rejects_malformed_or_missing_owner_identity(make_settings):
+    app = create_app(make_settings(internal_token=TOKEN))
+    with TestClient(app) as client:
+        assert client.get("/api/scans", headers={"Authorization": f"Bearer {TOKEN}", "X-LeadSense-User-Id": "a" * 36}).status_code == 404
+        assert client.get("/api/scans", headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 404
+
+
+async def test_per_user_daily_scan_quota_preserves_idempotent_retries(make_settings, servers):
+    app = create_app(make_settings(internal_token=TOKEN, max_scans_per_user_per_day=1))
+    url = servers["minimal"].base
+    with TestClient(app) as client:
+        first = await app.state.scans.create_scan(url, 5, OWNER_A, "first-request")
+        # A retry returns its existing scan, even after the account reaches its quota.
+        retry = await app.state.scans.create_scan(url, 5, OWNER_A, "first-request")
+        assert retry.id == first.id
+        blocked = client.post("/api/scans", headers=headers(OWNER_A), json={"url": url, "max_pages": 5, "idempotency_key": "second-request"})
+        assert blocked.status_code == 429
+        assert blocked.headers["retry-after"] == "86400"
+        # The quota belongs to the verified account, not the website or another account.
+        allowed_for_other_user = client.post("/api/scans", headers=headers(OWNER_B), json={"url": url, "max_pages": 5, "idempotency_key": "other-user"})
+        assert allowed_for_other_user.status_code == 202
+
+
 def test_scan_queue_uses_database_leases_and_recovers_expired_claims(make_settings):
     from datetime import datetime, timedelta, timezone
     app = create_app(make_settings())

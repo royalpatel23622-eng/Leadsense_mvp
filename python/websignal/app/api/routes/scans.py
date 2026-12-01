@@ -15,7 +15,7 @@ from app.database.models import Page, Scan, ScanLog, Signal
 from app.database.session import get_db
 from app.security import UnsafeURLError
 from app.services.pdf_export import report_to_pdf, reportlab_available
-from app.services.scan_service import ConflictError
+from app.services.scan_service import ConflictError, ScanQuotaExceeded
 from app.services.visuals import remove_shots, shots_path
 
 router = APIRouter(prefix="/api/scans", tags=["scans"])
@@ -37,6 +37,8 @@ async def create_scan(body: ScanCreate, request: Request):
         raise HTTPException(400, f"This URL cannot be scanned: {exc}")
     except ConflictError as exc:
         raise HTTPException(409, str(exc))
+    except ScanQuotaExceeded as exc:
+        raise HTTPException(429, str(exc), headers={"Retry-After": "86400"})
     if request.app.state.settings.environment != "production" and scan.status == "queued":
         svc.start(scan.id, scan.max_pages)
     return {"id": scan.id, "status": "queued", "url": scan.url}
