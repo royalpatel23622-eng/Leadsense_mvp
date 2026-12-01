@@ -1,3 +1,9 @@
+envVarGroups:
+  - name: leadsense-websignal-internal
+    envVars:
+      - key: WEBSIGNAL_INTERNAL_TOKEN
+        generateValue: true
+
 services:
   - type: web
     name: leadsense-mvp
@@ -60,3 +66,38 @@ services:
         value: 20
       - key: USER_DAILY_API_CALL_LIMIT
         value: 120
+      - key: WEBSIGNAL_SERVICE_URL
+        fromService:
+          type: pserv
+          name: leadsense-websignal-python
+          property: hostport
+      - fromGroup: leadsense-websignal-internal
+
+  - type: pserv
+    name: leadsense-websignal-python
+    runtime: python
+    plan: starter
+    rootDir: python/websignal
+    buildCommand: pip install -r requirements.txt && pytest -q
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    autoDeployTrigger: commit
+    envVars:
+      - key: PORT
+        value: 10000
+      - key: NODE_ENV
+        value: production
+      - fromGroup: leadsense-websignal-internal
+      - key: DATABASE_URL
+        sync: false
+      - key: WEBSIGNAL_AI_PROVIDER
+        value: groq
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
+      - key: LEADSENSE_QUOTA_SERVICE_URL
+        sync: false
+      - key: USE_BROWSER
+        value: false
+      - key: ALLOW_PRIVATE_NETWORKS
+        value: false

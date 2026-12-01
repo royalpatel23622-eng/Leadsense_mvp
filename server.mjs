@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { createHmac } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
@@ -40,6 +40,9 @@ const YOUTUBE_KEY = process.env.YOUTUBE_API_KEY || '';
 const AI_PROVIDER = String(process.env.AI_PROVIDER || 'groq').trim().toLowerCase();
 const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
 const GROQ_MODEL = process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL;
+const WEBSIGNAL_SERVICE_VALUE = String(process.env.WEBSIGNAL_SERVICE_URL || '').replace(/\/+$/, '');
+const WEBSIGNAL_SERVICE_URL = WEBSIGNAL_SERVICE_VALUE && !/^https?:\/\//i.test(WEBSIGNAL_SERVICE_VALUE) ? `http://${WEBSIGNAL_SERVICE_VALUE}` : WEBSIGNAL_SERVICE_VALUE;
+const WEBSIGNAL_INTERNAL_TOKEN = process.env.WEBSIGNAL_INTERNAL_TOKEN || '';
 const AI_TIMEOUT_SECONDS = Math.max(5, Math.min(120, Number(process.env.AI_TIMEOUT_SECONDS || 45)));
 const AI_MAX_RETRIES = Math.max(0, Math.min(2, Number(process.env.AI_MAX_RETRIES ?? 1)));
 const AI_GLOBAL_DAILY_REQUEST_LIMIT = Math.max(1, Math.min(100_000, Number(process.env.AI_GLOBAL_DAILY_REQUEST_LIMIT || process.env.AI_MAX_DAILY_REQUESTS || 100)));
@@ -287,6 +290,33 @@ async function currentUser(req, res) {
   const profile = rows?.[0];
   if (!profile || profile.status !== 'active') return null;
   return { id: profile.id, email: profile.email || authUser.email || '', role: profile.role, plan: profile.plan, search_limit_override: profile.search_limit_override, created_at: profile.created_at };
+}
+
+async function websignalRequest(pathname, userId, { method = 'GET', body } = {}) {
+  if (!WEBSIGNAL_SERVICE_URL || !WEBSIGNAL_INTERNAL_TOKEN) {
+    throw Object.assign(new Error('The WebSignal Python service is not configured. Add its private service URL and internal token to the server settings.'), { status: 503, code: 'WEBSIGNAL_NOT_CONFIGURED' });
+  }
+  const response = await fetch(`${WEBSIGNAL_SERVICE_URL}${pathname}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${WEBSIGNAL_INTERNAL_TOKEN}`,
+      'X-LeadSense-User-Id': userId,
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      Accept: 'application/json',
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const text = await response.text();
+  let data = null;
+  if (text) { try { data = JSON.parse(text); } catch { throw Object.assign(new Error('WebSignal returned an invalid response.'), { status: 502, code: 'WEBSIGNAL_BAD_RESPONSE' }); } }
+  return { status: response.status, data };
+}
+
+function internalTokenMatches(req) {
+  const expected = Buffer.from(WEBSIGNAL_INTERNAL_TOKEN);
+  const supplied = Buffer.from(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
+  return expected.length > 0 && expected.length === supplied.length && timingSafeEqual(expected, supplied);
 }
 
 async function adminAudit(adminId, action, targetId = null, details = {}) {
@@ -826,7 +856,57 @@ async function handleApi(req, res, url, services = {}) {
   const pathname = url.pathname;
   const method = req.method || 'GET';
   if (!await withinRateLimit(req, res, pathname)) return;
-  if (['POST','PATCH','DELETE'].includes(method) && !isSameOrigin(req)) return safeError(res, 403, 'ORIGIN_CHECK_FAILED', 'This request did not come from this app. Refresh the page and try again.');
+  if (['POST','PATCH','DELETE'].includes(method) && pathname !== '/api/internal/websignal/ai-usage' && !isSameOrigin(req)) return safeError(res, 403, 'ORIGIN_CHECK_FAILED', 'This request did not come from this app. Refresh the page and try again.');
+
+  if (pathname === '/api/internal/websignal/ai-usage' && method === 'POST') {
+    if (!WEBSIGNAL_INTERNAL_TOKEN || !internalTokenMatches(req)) return safeError(res, 404, 'NOT_FOUND', 'Not found.');
+    const body = await readJson(req, 2_000);
+    const userId = typeof body.userId === 'string' ? body.userId : '';
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(userId)) return safeError(res, 400, 'INVALID_USER', 'A valid workspace user is required.');
+    if (body.action === 'reserve') {
+      try { const reserve = services.reserveAiUsage || reserveAiUsage; return send(res, 200, { quota: await reserve(userId, 'websignal') }); }
+      catch (error) { return safeError(res, error.status || 503, error.code || 'AI_USAGE_STORE_UNAVAILABLE', error.message || 'Shared AI usage limits are unavailable.'); }
+    }
+    if (body.action === 'record') {
+      try {
+        const record = services.recordAiUsage || recordAiUsage;
+        await record(userId, 'websignal', body.usage && typeof body.usage === 'object' ? body.usage : {}, body.latencyMs);
+        return send(res, 200, { recorded: true });
+      } catch { return safeError(res, 503, 'AI_USAGE_METRICS_UNAVAILABLE', 'Could not save AI usage metrics.'); }
+    }
+    return safeError(res, 400, 'INVALID_ACTION', 'Choose a valid AI usage action.');
+  }
+
+  if (pathname === '/api/websignal/scans' && ['GET','POST'].includes(method)) {
+    const user = await currentUser(req, res);
+    if (!user) return safeError(res, 401, 'AUTH_REQUIRED', 'Sign in to use Website Intelligence.');
+    let backendPath = '/api/scans';
+    let body;
+    if (method === 'POST') {
+      const input = await readJson(req, 2_000);
+      if (typeof input.url !== 'string' || !input.url.trim()) return safeError(res, 400, 'WEBSITE_REQUIRED', 'Enter a public website address to scan.');
+      const pages = Number(input.pageLimit ?? input.max_pages ?? 5);
+      if (![5, 10, 20].includes(pages)) return safeError(res, 400, 'INVALID_PAGE_LIMIT', 'Choose a scan size of 5, 10, or 20 pages.');
+      body = { url: input.url, max_pages: pages, idempotency_key: typeof input.idempotency_key === 'string' ? input.idempotency_key.slice(0, 100) : undefined };
+    }
+    try {
+      const result = await websignalRequest(backendPath, user.id, { method, body });
+      return send(res, result.status, result.data);
+    } catch (error) { return safeError(res, error.status || 502, error.code || 'WEBSIGNAL_UNAVAILABLE', error.message || 'Website Intelligence is temporarily unavailable.'); }
+  }
+  const websignalRoute = pathname.match(/^\/api\/websignal\/scans\/([0-9a-f-]{36})(?:\/(report|ai|cancel|compare))?$/i);
+  if (websignalRoute && ['GET','POST','DELETE'].includes(method)) {
+    const user = await currentUser(req, res);
+    if (!user) return safeError(res, 401, 'AUTH_REQUIRED', 'Sign in to use Website Intelligence.');
+    const [, scanId, action] = websignalRoute;
+    if (method === 'POST' && !['ai','cancel'].includes(action)) return safeError(res, 405, 'METHOD_NOT_ALLOWED', 'This scan action is not available.');
+    if (method === 'DELETE' && action) return safeError(res, 405, 'METHOD_NOT_ALLOWED', 'This scan action is not available.');
+    const backendPath = `/api/scans/${scanId}${action ? `/${action}` : ''}`;
+    try {
+      const result = await websignalRequest(backendPath, user.id, { method });
+      return send(res, result.status, result.data ?? { ok: true });
+    } catch (error) { return safeError(res, error.status || 502, error.code || 'WEBSIGNAL_UNAVAILABLE', error.message || 'Website Intelligence is temporarily unavailable.'); }
+  }
 
   if (pathname === '/api/auth/signup' && method === 'POST') {
     const body = await readJson(req, 8_000);

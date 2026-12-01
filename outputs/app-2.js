@@ -100,13 +100,15 @@ const opportunitiesCore=window.opportunities;window.opportunities=function(){ret
 let websiteIntelligenceResult = null;
 let websiteIntelligenceBusy = false;
 let websiteIntelligenceAiBusy = false;
+let websiteIntelligenceHistory = null;
 async function runWebsiteAiAnalysis(){
   if(!websiteIntelligenceResult||websiteIntelligenceAiBusy)return;
   websiteIntelligenceAiBusy=true; render();
   try{
     const previousReport=websiteIntelligenceResult;
-    const response=await apiRequest('/api/website-intelligence/analyze',{method:'POST',body:JSON.stringify({url:previousReport.targetUrl,pageLimit:Number($('#websiteIntelligencePageLimit')?.value||5)})});
-    websiteIntelligenceResult=Array.isArray(response.findings)?response:{...previousReport,...response,aiAnalysis:null};
+    await apiRequest(`/api/websignal/scans/${encodeURIComponent(previousReport.scanId)}/ai`,{method:'POST'});
+    const response=await apiRequest(`/api/websignal/scans/${encodeURIComponent(previousReport.scanId)}/report`);
+    websiteIntelligenceResult=mapWebsignalReport(response.scan,response.report);
   }catch(error){
     websiteIntelligenceResult={...websiteIntelligenceResult,aiStatus:'fallback',aiNotice:error.message,aiAnalysis:null};
   }finally{websiteIntelligenceAiBusy=false;render()}
@@ -116,11 +118,60 @@ window.websiteIntelligenceView = function(){
   const report = websiteIntelligenceResult;
   return `<section class="page website-intelligence-page">
     <div class="discovery-hero website-intelligence-hero"><div class="discovery-copy"><span class="discovery-kicker"><i class="pulse-dot"></i> Website Intelligence</span><h1>Find website<br><span>signals worth a look.</span></h1><p>Scan a public business website for observable technical, search, accessibility, and enquiry-path signals. Review each source before you contact anyone.</p></div><div class="discovery-illustration" aria-hidden="true"><div class="disco-ring"></div><div class="disco-leaf"></div><div class="disco-core"></div><div class="disco-sun"></div><div class="disco-diamond"></div><div class="disco-tag"><b>Scan</b> · Public pages<br><b>Evidence</b> · Linked sources</div></div></div>
-    <form id="websiteIntelligenceForm" class="discovery-box website-intelligence-form"><div class="discovery-box-head"><strong>Which website should we review?</strong><span>This is separate from YouTube discovery and your CRM.</span></div><div class="discover-form"><label class="searchbox"><span aria-hidden="true">⌕</span><input id="websiteIntelligenceUrl" type="url" required maxlength="500" placeholder="https://example.com" value="${esc(report?.targetUrl || '')}" autocomplete="url"></label><button class="primary-btn blue" type="submit" ${websiteIntelligenceBusy?'disabled':''}>${websiteIntelligenceBusy?'Scanning…':'Scan website'} <span aria-hidden="true">↗</span></button></div><div class="refine-row website-intelligence-options"><span class="refine-label">Scan size</span><select id="websiteIntelligencePageLimit" aria-label="Choose website scan size"><option value="5" ${report?.pageLimit===5?'selected':''}>5 pages · quick scan</option><option value="10" ${report?.pageLimit===10?'selected':''}>10 pages · wider scan</option></select><span class="country-note">Public pages only · no login or contact details collected</span></div><div class="website-intelligence-examples"><span>Try a public site:</span><button class="tag" type="button" data-intel-example="https://example.com">Example.com</button><small>Demo placeholder — use a real business URL to get a real report.</small></div><div id="websiteIntelligenceProgress" aria-live="polite"></div></form>
+    <form id="websiteIntelligenceForm" class="discovery-box website-intelligence-form"><div class="discovery-box-head"><strong>Which website should we review?</strong><span>This is separate from YouTube discovery and your CRM.</span></div><div class="discover-form"><label class="searchbox"><span aria-hidden="true">⌕</span><input id="websiteIntelligenceUrl" type="url" required maxlength="500" placeholder="https://example.com" value="${esc(report?.targetUrl || '')}" autocomplete="url"></label><button class="primary-btn blue" type="submit" ${websiteIntelligenceBusy?'disabled':''}>${websiteIntelligenceBusy?'Scanning…':'Scan website'} <span aria-hidden="true">↗</span></button></div><div class="refine-row website-intelligence-options"><span class="refine-label">Scan size</span><select id="websiteIntelligencePageLimit" aria-label="Choose website scan size"><option value="5" ${report?.pageLimit===5?'selected':''}>5 pages · quick scan</option><option value="10" ${report?.pageLimit===10?'selected':''}>10 pages · wider scan</option><option value="20" ${report?.pageLimit===20?'selected':''}>20 pages · deep scan</option></select><span class="country-note">Public pages only · no sign-in or private pages</span></div><div class="website-intelligence-examples"><span>Try a public site:</span><button class="tag" type="button" data-intel-example="https://example.com">Example.com</button><small>Use a public business website that you are allowed to review.</small></div><div id="websiteIntelligenceProgress" aria-live="polite"></div></form>
+    <div class="website-intelligence-history-tools"><button class="soft-btn" type="button" data-intel-history>Recent scans</button>${websiteIntelligenceHistory?`<div class="website-intelligence-history">${websiteIntelligenceHistory.length?websiteIntelligenceHistory.map(scan=>`<button type="button" data-intel-open-scan="${esc(scan.id)}"><b>${esc(scan.domain||scan.url)}</b><small>${esc(scan.status)} · ${esc(new Date(scan.created_at).toLocaleString())}</small></button>`).join(''):'<small>No saved scans yet.</small>'}</div>`:''}</div>
     ${report?websiteIntelligenceReportMarkup(report):'<div class="website-intelligence-empty"><div class="intel-empty-mark">✦</div><h2>Your report will appear here</h2><p>Enter a public website above. LeadSense will check a small number of pages and link each observation to its source.</p></div>'}
-    <p class="source-note website-intelligence-disclaimer">Website signals are not proof of poor quality or buying intent. The scan does not run JavaScript, inspect private pages, or measure Core Web Vitals. Reports are not saved to your account and stay in this browser session only.</p>
+    <p class="source-note website-intelligence-disclaimer">Website signals are observations, not proof of poor quality or buying intent. The scan checks public pages only. It cannot see private analytics or confirm whether a business wants to buy a service.</p>
   </section>`;
 };
+
+function mapWebsignalReport(scan, raw){
+  const overview=raw?.overview||{};
+  const signals=Array.isArray(raw?.signals)?raw.signals:[];
+  const opportunities=Array.isArray(raw?.opportunities)?raw.opportunities:[];
+  const findings=signals.filter(item=>item.finding_type!=='observation').map(item=>({
+    id:item.signal_id,category:item.category,status:item.finding_type==='confirmed_issue'?'finding':'review',severity:item.severity,
+    summary:item.title,evidence:item.evidence?.observation||item.description,sourceUrl:item.evidence?.url||overview.final_url||scan?.url,
+  }));
+  const mappedOpportunities=opportunities.map(item=>({
+    id:item.rule_id,rank:item.rank,service:item.service,tier:item.tier,score:item.score,
+    confirmedProblem:item.confirmed_problem,inferredImplication:item.inferred_implication,
+    why:item.why_service,evidenceIds:item.signal_types||[],scoreDimensions:item.score_dimensions,
+  }));
+  const ai=raw?.ai_analysis||{};
+  const technology=raw?.technology?.detected||[];
+  return {
+    scanId:scan?.id,targetUrl:overview.final_url||scan?.url,scannedAt:raw.generated_at,pageLimit:scan?.max_pages||10,
+    pagesScanned:(raw.pages_scanned||[]).length,siteOpportunityScore:overview.overall_opportunity_score||0,
+    findings,opportunities:mappedOpportunities,technologies:technology,
+    pages:(raw.pages_scanned||[]).map(page=>({url:page.url,title:page.title,status:page.status,responseMs:page.load_ms})),
+    performance:{averageHtmlResponseMs:raw.performance_measurements?.http_fetch?.average_fetch_ms,htmlBytes:0},
+    aiAnalysis:ai.analysis?{
+      ...ai.analysis,provider:ai.provider,model:ai.model,
+      finding_groups:(ai.analysis.signal_groups||[]).map(group=>({title:group.title,explanation:group.underlying_problem,finding_ids:group.signal_ids||[]})),
+      opportunity_insights:(ai.analysis.opportunity_insights||[]).map(item=>({...item,next_steps:item.recommended_next_steps||[]})),
+    }:null,aiStatus:ai.status,aiNotice:ai.error||null,
+    featureSuggestions:raw.feature_suggestions?.ai?.ideas||[],comparison:null,
+    notice:(raw.limitations||[]).join(' '),sourceReport:raw,
+  };
+}
+
+async function getCompletedWebsignalReport(scanId){
+  const result=await apiRequest(`/api/websignal/scans/${encodeURIComponent(scanId)}/report`);
+  return mapWebsignalReport(result.scan,result.report);
+}
+
+async function waitForWebsignalScan(scanId,progress){
+  const deadline=Date.now()+15*60_000;
+  while(Date.now()<deadline){
+    const scan=await apiRequest(`/api/websignal/scans/${encodeURIComponent(scanId)}`);
+    if(progress)progress.innerHTML=`<div class="website-scan-loading"><i></i> ${esc(scan.status_message||scan.stage||'Checking the website…')} · ${Math.max(0,Math.min(100,Number(scan.progress)||0))}%</div>`;
+    if(['completed','blocked'].includes(scan.status))return getCompletedWebsignalReport(scanId);
+    if(['failed','cancelled'].includes(scan.status))throw new Error(scan.error||`The scan ${scan.status}.`);
+    await new Promise(resolve=>setTimeout(resolve,1400));
+  }
+  throw new Error('This scan is taking longer than expected. It is still saved in your workspace; refresh later to check it.');
+}
 
 function websiteIntelligenceReportMarkup(report){
   const findings = Array.isArray(report.findings) ? report.findings : [];
@@ -136,11 +187,15 @@ function websiteIntelligenceReportMarkup(report){
   const analysis=report.aiAnalysis;
   const aiMarkup=analysis?`<div class="intel-ai-result"><div class="intel-ai-summary"><span class="eyebrow">${esc(analysis.provider||'Groq')} · ${esc(analysis.model||'AI')}</span><h3>Plain-language read</h3><p>${esc(analysis.executive_summary)}</p></div>${analysis.finding_groups?.length?`<div class="intel-ai-groups">${analysis.finding_groups.map(group=>`<article><b>${esc(group.title)}</b><p>${esc(group.explanation)}</p><small>Findings: ${group.finding_ids.map(id=>esc(findings.find(item=>item.id===id)?.summary||id)).join(' · ')}</small></article>`).join('')}</div>`:''}${analysis.caveats?.length?`<p class="intel-ai-caveats"><b>AI caveats:</b> ${analysis.caveats.map(esc).join(' ')}</p>`:''}</div>`:'';
   const aiInsights=(analysis?.opportunity_insights||[]).map(insight=>`<div class="intel-ai-insight"><b>${esc(opportunities.find(item=>item.id===insight.opportunity_id)?.service||insight.opportunity_id)}</b><p>${esc(insight.interpretation)}</p>${insight.next_steps?.length?`<small>Possible next step: ${esc(insight.next_steps[0])}</small>`:''}${insight.outreach_angle?`<small>Outreach angle: ${esc(insight.outreach_angle)}</small>`:''}</div>`).join('');
-  return `<section class="website-intelligence-report" aria-live="polite"><div class="intel-report-heading"><div><span class="eyebrow">Website report · ${esc(new Date(report.scannedAt).toLocaleString())}</span><h2>${esc(report.targetUrl)}</h2><p>${Number(report.pagesScanned)||0} of up to ${Number(report.pageLimit)||5} pages scanned · ${needsReview.length} findings to review</p></div><button class="soft-btn" type="button" data-intel-new-scan>New scan</button></div>
+  const featureSuggestions=(report.featureSuggestions||[]).map(item=>`<article class="intel-opportunity"><span class="intel-opportunity-icon">✦</span><div><span class="eyebrow">${esc(item.effort||'Suggested')}</span><h3>${esc(item.title)}</h3><p>${esc(item.why_it_fits||item.what_to_build||'A possible idea based on the public pages reviewed.')}</p></div></article>`).join('');
+  const comparison=report.comparison;
+  return `<section class="website-intelligence-report" aria-live="polite"><div class="intel-report-heading"><div><span class="eyebrow">Website report · ${esc(new Date(report.scannedAt).toLocaleString())}</span><h2>${esc(report.targetUrl)}</h2><p>${Number(report.pagesScanned)||0} of up to ${Number(report.pageLimit)||5} pages scanned · ${needsReview.length} findings to review</p></div><div class="website-intelligence-report-actions"><button class="soft-btn" type="button" data-intel-compare>Compare with previous</button><button class="soft-btn" type="button" data-intel-download-json>Download JSON</button><button class="soft-btn" type="button" data-intel-new-scan>New scan</button></div></div>
     <div class="intel-overview-score"><div class="intel-score-orbit" style="--score:${Number(report.siteOpportunityScore)||0}"><b>${Number(report.siteOpportunityScore)||0}</b><small>/100</small></div><div><span class="eyebrow">Evidence-based service fit</span><h3>${opportunities.length?`${opportunities.length} possible service ${opportunities.length===1?'match':'matches'}`:'No service matches yet'}</h3><p>This score ranks evidence and service fit from this small scan. It does not estimate buying intent, website quality, or how much money a lead is worth.</p></div><div class="intel-signal-bars"><span><i style="--bar:${Math.min(100,needsReview.length*11)}%"></i>Signals to review <b>${needsReview.length}</b></span><span><i style="--bar:${Math.min(100,opportunities.length*17)}%"></i>Service matches <b>${opportunities.length}</b></span><span><i style="--bar:${Math.min(100,(Number(report.pagesScanned)||0)/Math.max(1,Number(report.pageLimit)||5)*100)}%"></i>Pages scanned <b>${Number(report.pagesScanned)||0}/${Number(report.pageLimit)||5}</b></span></div></div>
     <div class="intel-summary-grid"><div class="panel intel-summary-card"><span>Pages checked</span><b>${Number(report.pagesScanned)||0}</b><small>Maximum ${Number(report.pageLimit)||5}</small></div><div class="panel intel-summary-card"><span>Signals to review</span><b>${needsReview.length}</b><small>Evidence-linked observations</small></div><div class="panel intel-summary-card"><span>Avg. HTML response</span><b>${average==null?'—':`${Number(average)} ms`}</b><small>Not full page speed</small></div><div class="panel intel-summary-card"><span>HTML received</span><b>${htmlKb.toFixed(1)} KB</b><small>Does not include images or scripts</small></div></div>
     <div class="intel-ai-panel"><div class="intel-section-head"><div><span class="eyebrow">AI explanation</span><h2>Make the findings easier to use</h2><p>Groq explains the scan facts and drafts careful next steps. The observed findings and score above stay deterministic.</p></div><button class="primary-btn blue" type="button" data-intel-run-ai ${websiteIntelligenceAiBusy?'disabled':''}>${websiteIntelligenceAiBusy?'<span class="intel-spinner"></span> Explaining…':analysis?'Run again':'Explain findings'}</button></div>${aiMarkup||`<div class="intel-ai-prompt">${esc(report.aiNotice||'Run the AI explanation when you are ready. A fresh scan will be checked on the server.')}</div>`}${aiInsights?`<div class="intel-ai-opportunities">${aiInsights}</div>`:''}</div>
     ${opportunities.length?`<div class="intel-section-head"><div><span class="eyebrow">Independent ideas</span><h2>Services that may fit</h2><p>These are possible service matches for observed signals, not claims about the business.</p></div></div><div class="intel-opportunity-grid">${suggestions}</div>`:''}
+    ${featureSuggestions?`<div class="intel-section-head"><div><span class="eyebrow">Possible website improvements</span><h2>Ideas to explore</h2><p>Suggestions are conversation starters, not verified business needs.</p></div></div><div class="intel-opportunity-grid">${featureSuggestions}</div>`:''}
+    ${comparison?`<div class="intel-limitations"><b>Compared with the previous completed scan</b><p>${comparison.previous?`Score change: ${comparison.score_change==null?'not available':`${Number(comparison.score_change)>0?'+':''}${comparison.score_change}`} · ${comparison.new?.length||0} new signals · ${comparison.resolved?.length||0} resolved signals.`:'No earlier completed scan is available for this website in your workspace.'}</p></div>`:''}
     <div class="intel-section-head"><div><span class="eyebrow">Observed evidence</span><h2>What the scan found</h2><p>Each item links to the page where it was observed.</p></div></div><div class="intel-signal-grid">${cards||'<div class="panel empty">No signals were returned for this scan.</div>'}</div>
     <div class="intel-section-head"><div><span class="eyebrow">Site context</span><h2>Technology markers</h2><p>These are hints in page HTML, not verified software inventory.</p></div></div><div class="intel-tech-list">${technologies}</div>
     <details class="intel-pages"><summary>Pages scanned (${pages.length})</summary><div>${pages.map(page=>`<a href="${esc(page.url)}" target="_blank" rel="noopener noreferrer"><b>${esc(page.title||page.url)}</b><small>${esc(page.url)} · HTTP ${Number(page.status)||0} · ${Number(page.responseMs)||0} ms</small></a>`).join('')}</div></details>
@@ -159,9 +214,11 @@ document.addEventListener('submit',async event=>{
   const button=event.target.querySelector('button[type="submit"]');
   const progress=$('#websiteIntelligenceProgress');
   if(button){button.disabled=true;button.innerHTML='<span class="intel-spinner"></span> Scanning…'}
-  if(progress)progress.innerHTML='<div class="website-scan-loading"><i></i> Checking the home page and selected internal pages…</div>';
+  if(progress)progress.innerHTML='<div class="website-scan-loading"><i></i> Queuing a safe, public-page scan…</div>';
   try{
-    websiteIntelligenceResult=await apiRequest('/api/website-intelligence',{method:'POST',body:JSON.stringify({url,pageLimit:Number($('#websiteIntelligencePageLimit')?.value||5)})});
+    const idempotencyKey=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const queued=await apiRequest('/api/websignal/scans',{method:'POST',body:JSON.stringify({url,pageLimit:Number($('#websiteIntelligencePageLimit')?.value||5),idempotency_key:idempotencyKey})});
+    websiteIntelligenceResult=await waitForWebsignalScan(queued.id,progress);
     websiteIntelligenceBusy=false;
     render();
     window.scrollTo({top:0,behavior:'smooth'});
@@ -176,5 +233,9 @@ document.addEventListener('click',event=>{
   const example=event.target.closest('[data-intel-example]');
   if(example){const input=$('#websiteIntelligenceUrl');if(input){input.value=example.dataset.intelExample;input.focus()}}
   if(event.target.closest('[data-intel-new-scan]')){websiteIntelligenceResult=null;websiteIntelligenceAiBusy=false;render();$('#websiteIntelligenceUrl')?.focus()}
+  if(event.target.closest('[data-intel-download-json]')&&websiteIntelligenceResult?.sourceReport){const blob=new Blob([JSON.stringify(websiteIntelligenceResult.sourceReport,null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`websignal-${new URL(websiteIntelligenceResult.targetUrl).hostname}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
+  if(event.target.closest('[data-intel-compare]')&&websiteIntelligenceResult?.scanId){apiRequest(`/api/websignal/scans/${encodeURIComponent(websiteIntelligenceResult.scanId)}/compare`).then(result=>{websiteIntelligenceResult.comparison=result;render()}).catch(error=>toast(error.message))}
+  if(event.target.closest('[data-intel-history]')){apiRequest('/api/websignal/scans?limit=20').then(result=>{websiteIntelligenceHistory=result.items||[];render()}).catch(error=>toast(error.message))}
+  const historyItem=event.target.closest('[data-intel-open-scan]');if(historyItem){const scanId=historyItem.dataset.intelOpenScan;apiRequest(`/api/websignal/scans/${encodeURIComponent(scanId)}/report`).then(result=>{websiteIntelligenceResult=mapWebsignalReport(result.scan,result.report);render()}).catch(error=>toast(error.message))}
 });
 window.loadBackendData();

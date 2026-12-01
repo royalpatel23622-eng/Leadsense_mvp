@@ -41,8 +41,9 @@ test('creator country and search region remain separate controls', () => {
 });
 
 test('AI remains same-origin and the browser no longer connects to local Ollama', () => {
-  assert.match(intelligence, /\/api\/website-intelligence\/analyze/);
-  assert.match(intelligence, /Array\.isArray\(response\.findings\)\?response:/);
+  assert.match(intelligence, /\/api\/websignal\/scans/);
+  assert.match(intelligence, /waitForWebsignalScan/);
+  assert.match(intelligence, /mapWebsignalReport/);
   assert.doesNotMatch(intelligence, /127\.0\.0\.1:11434|OLLAMA_ORIGINS|ollamaLocalFetch/);
   assert.match(discovery, /aiStatus === 'ready'/);
   assert.match(discovery, /Review each filter before searching/);
