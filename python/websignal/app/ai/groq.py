@@ -16,6 +16,31 @@ logger = logging.getLogger("websignal.ai.groq")
 current_owner_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("websignal_owner_id", default=None)
 
 
+def _groq_strict_schema(schema: dict) -> dict:
+    """Convert a Pydantic JSON schema to Groq's strict Structured Outputs subset."""
+    omitted = {"title", "default", "maxItems", "minItems", "maxLength", "minLength"}
+
+    def clean(value):
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result = {}
+        for key, item in value.items():
+            if key in omitted:
+                continue
+            if key in {"properties", "$defs"} and isinstance(item, dict):
+                result[key] = {name: clean(definition) for name, definition in item.items()}
+            else:
+                result[key] = clean(item)
+        if value.get("type") == "object":
+            result["required"] = list((value.get("properties") or {}).keys())
+            result["additionalProperties"] = False
+        return result
+
+    return clean(schema)
+
+
 class GroqProvider(AIProvider):
     name = "groq"
     endpoint = "https://api.groq.com/openai/v1"
@@ -63,9 +88,9 @@ class GroqProvider(AIProvider):
             "model": self.model,
             "messages": messages,
             "temperature": 0,
-            "max_tokens": 3000,
+            "max_completion_tokens": 3000,
             "response_format": {"type": "json_schema", "json_schema": {
-                "name": "websignal_result", "strict": True, "schema": schema,
+                "name": "websignal_result", "strict": True, "schema": _groq_strict_schema(schema),
             }},
         }
         timeout = httpx.Timeout(self.s.ai_timeout_seconds, connect=8.0)

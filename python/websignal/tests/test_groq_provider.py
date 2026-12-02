@@ -2,7 +2,8 @@ import json
 
 import pytest
 
-from app.ai.groq import GroqProvider
+from app.ai.groq import GroqProvider, _groq_strict_schema
+from app.ai.schemas import AIAnalysis, FeatureIdeas
 from app.ai.service import get_provider
 
 
@@ -59,6 +60,30 @@ async def test_groq_provider_uses_server_key_and_strict_json_schema(monkeypatch,
     assert url.endswith("/chat/completions")
     assert request["headers"]["Authorization"] == "Bearer server-secret"
     assert request["json"]["response_format"]["json_schema"]["strict"] is True
+    assert request["json"]["response_format"]["json_schema"]["schema"]["required"] == ["ok"]
+    assert request["json"]["max_completion_tokens"] == 3000
+    assert "max_tokens" not in request["json"]
+
+
+def test_groq_strict_schemas_mark_every_field_required_and_close_objects():
+    for model in (AIAnalysis, FeatureIdeas):
+        schema = _groq_strict_schema(model.model_json_schema())
+
+        def check_schema(node):
+            assert not {"title", "default", "maxItems", "minItems", "maxLength", "minLength"}.intersection(node)
+            if node.get("type") == "object":
+                properties = node.get("properties", {})
+                assert set(node["required"]) == set(properties)
+                assert len(node["required"]) == len(properties)
+                assert node["additionalProperties"] is False
+            for child in (node.get("properties") or {}).values():
+                check_schema(child)
+            for child in (node.get("$defs") or {}).values():
+                check_schema(child)
+            if isinstance(node.get("items"), dict):
+                check_schema(node["items"])
+
+        check_schema(schema)
 
 
 @pytest.mark.asyncio
