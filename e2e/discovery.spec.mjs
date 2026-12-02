@@ -116,8 +116,10 @@ test('CRM scans a saved public website and shows source-backed technical checks'
     if (url.pathname === '/api/prospects' && request.method() === 'GET') return route.fulfill({ json: [{ id: '22222222-2222-4222-8222-222222222222', business_name: 'Brightline Studio', category: 'Design studio', target_service: 'Website development', target_market: 'US', stage: 'Researching', notes: 'Independent prospect', website: 'https://brightline.example/' }] });
     if (url.pathname === '/api/prospects/22222222-2222-4222-8222-222222222222/website-scan' && request.method() === 'POST') {
       scanCalls.push(request.postDataJSON());
-      return route.fulfill({ json: { schemaVersion: 1, scannedAt: '2026-11-30T00:00:00Z', targetUrl: 'https://brightline.example/', pagesScanned: 1, findings: [{ id: 'meta_description', status: 'finding', summary: 'The home page does not include a meta description.', sourceUrl: 'https://brightline.example/', evidence: 'No description tag found.' }], pages: [{ url: 'https://brightline.example/', title: 'Brightline Studio' }], notice: 'This limited HTML scan shows visible technical signals.' } });
+      return route.fulfill({ status: 202, json: { id: '66666666-6666-4666-8666-666666666666', status: 'queued', url: 'https://brightline.example/' } });
     }
+    if (url.pathname === '/api/websignal/scans/66666666-6666-4666-8666-666666666666') return route.fulfill({ json: { id: '66666666-6666-4666-8666-666666666666', status: 'completed', stage: 'done', progress: 100, status_message: 'Scan complete', max_pages: 5, url: 'https://brightline.example/', finished_at: '2026-11-30T00:00:00Z' } });
+    if (url.pathname === '/api/websignal/scans/66666666-6666-4666-8666-666666666666/report') return route.fulfill({ json: { scan: { id: '66666666-6666-4666-8666-666666666666', status: 'completed', max_pages: 5, url: 'https://brightline.example/', finished_at: '2026-11-30T00:00:00Z' }, report: { overview: { final_url: 'https://brightline.example/', overall_opportunity_score: 20 }, generated_at: '2026-11-30T00:00:00Z', pages_scanned: [{ url: 'https://brightline.example/', type: 'home', status: 200, title: 'Brightline Studio', load_ms: 180 }], signals: [{ signal_id: 'meta_description', title: 'The home page does not include a meta description.', finding_type: 'confirmed_issue', category: 'seo', severity: 'medium', description: 'The home page is missing a description tag.', evidence: { observation: 'No description tag found.', url: 'https://brightline.example/' } }], opportunities: [], limitations: ['This limited scan shows signals for review.'] } } });
     if (['/api/tasks', '/api/search-presets', '/api/searches'].includes(url.pathname)) return route.fulfill({ json: [] });
     if (url.pathname === '/api/prospects/22222222-2222-4222-8222-222222222222' && request.method() === 'PATCH') return route.fulfill({ json: { id: '22222222-2222-4222-8222-222222222222', business_name: 'Brightline Studio', website: request.postDataJSON().website, notes: request.postDataJSON().notes } });
     return route.fulfill({ status: 404, json: { error: { message: `Unexpected API route ${url.pathname}` } } });
@@ -145,17 +147,18 @@ test('Website Intelligence is a separate LeadSense tool using source-linked scan
     if (url.pathname === '/api/auth/session') return route.fulfill({ json: { authenticated: true, user: { id: 'user-1', email: 'test@example.com', role: 'member' } } });
     if (url.pathname === '/api/health') return route.fulfill({ json: { ok: true, database: 'connected', youtube: 'configured' } });
     if (['/api/prospects', '/api/tasks', '/api/search-presets', '/api/searches'].includes(url.pathname)) return route.fulfill({ json: [] });
-    if (url.pathname === '/api/website-intelligence' && request.method() === 'POST') {
+    if (url.pathname === '/api/websignal/scans' && request.method() === 'POST') {
       scans.push(request.postDataJSON());
-      return route.fulfill({ json: {
-        schemaVersion: 1, scannedAt: '2026-11-30T00:00:00Z', targetUrl: 'https://studio.example/', pagesScanned: 5, pageLimit: 10,
-        findings: [{ id: 'meta_description', status: 'finding', category: 'seo', severity: 'medium', summary: 'The home page does not include a meta description.', sourceUrl: 'https://studio.example/', evidence: 'No description tag found.' }],
-        opportunities: [{ id: 'seo_review', service: 'On-page SEO and website content', why: 'The scan found page metadata to review.', evidenceIds: ['meta_description'], intent: 'Unverified.' }],
-        technologies: [{ name: 'WordPress', evidence: 'WordPress asset path' }],
-        performance: { averageHtmlResponseMs: 180, htmlBytes: 12288, note: 'HTML response only.' },
-        pages: [{ url: 'https://studio.example/', status: 200, title: 'Studio', responseMs: 180 }], notice: 'This is an observable scan, not buying intent.',
-      } });
+      return route.fulfill({ status: 202, json: { id: '77777777-7777-4777-8777-777777777777', status: 'queued', url: 'https://studio.example/' } });
     }
+    if (url.pathname === '/api/websignal/scans/77777777-7777-4777-8777-777777777777') return route.fulfill({ json: { id: '77777777-7777-4777-8777-777777777777', status: 'completed', stage: 'done', progress: 100, status_message: 'Scan complete', max_pages: 10, url: 'https://studio.example/', finished_at: '2026-11-30T00:00:00Z' } });
+    if (url.pathname === '/api/websignal/scans/77777777-7777-4777-8777-777777777777/report') return route.fulfill({ json: { scan: { id: '77777777-7777-4777-8777-777777777777', status: 'completed', max_pages: 10, url: 'https://studio.example/', finished_at: '2026-11-30T00:00:00Z' }, report: {
+      overview: { final_url: 'https://studio.example/', overall_opportunity_score: 20 }, generated_at: '2026-11-30T00:00:00Z',
+      pages_scanned: [{ url: 'https://studio.example/', type: 'home', status: 200, title: 'Studio', load_ms: 180 }],
+      signals: [{ signal_id: 'meta_description', title: 'The home page does not include a meta description.', finding_type: 'confirmed_issue', category: 'seo', severity: 'medium', description: 'The home page is missing a description tag.', evidence: { observation: 'No description tag found.', url: 'https://studio.example/' } }],
+      opportunities: [{ rule_id: 'seo_review', rank: 1, service: 'On-page SEO and website content', tier: 'Possible service fit', score: 60, confirmed_problem: 'The scan found page metadata to review.', why_service: 'The scanned page contains a reviewable signal.', signal_types: ['meta_description'] }],
+      technology: { detected: [{ name: 'WordPress', evidence: 'WordPress asset path' }] }, performance_measurements: { http_fetch: { average_fetch_ms: 180 } }, limitations: ['This is an observable scan, not buying intent.'],
+    } } });
     return route.fulfill({ status: 404, json: { error: { message: `Unexpected API route ${url.pathname}` } } });
   });
   const errors = [];
@@ -169,7 +172,8 @@ test('Website Intelligence is a separate LeadSense tool using source-linked scan
   await expect(page.locator('.website-intelligence-report')).toContainText('The home page does not include a meta description.');
   await expect(page.locator('.website-intelligence-report')).toContainText('On-page SEO and website content');
   await expect(page.locator('.website-intelligence-report a[href="https://studio.example/"]').first()).toBeVisible();
-  expect(scans).toEqual([{ url: 'https://studio.example/', pageLimit: 10 }]);
+  expect(scans).toHaveLength(1);
+  expect(scans[0]).toMatchObject({ url: 'https://studio.example/', pageLimit: 10 });
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   expect(errors).toEqual([]);

@@ -15,7 +15,7 @@ let server;
 let baseUrl;
 let reserved = [];
 let recorded = [];
-let scans = [];
+let websignalCalls = [];
 
 globalThis.fetch = async input => {
   const url = new URL(String(input));
@@ -30,8 +30,10 @@ before(async () => {
     reserveAiUsage: async (id, category) => { reserved.push({ id, category }); return { user: 1, userLimit: 10 }; },
     recordAiUsage: (...args) => { recorded.push(args); },
     interpretYoutubeSearch: async (query, deterministic) => ({ result: { ...deterministic, provider: 'groq', filters: { ...deterministic.filters, searchTerms: 'gaming' } }, usage: { inputTokens: 10, outputTokens: 8 } }),
-    scanWebsite: async url => { scans.push(url); return { schemaVersion: 1, targetUrl: url, scannedAt: '2026-11-30T00:00:00.000Z', pageLimit: 5, pagesScanned: 1, findings: [{ id: 'mobile', status: 'finding', summary: 'Viewport missing' }], opportunities: [] }; },
-    interpretWebsiteScan: async () => ({ analysis: { provider: 'groq', model: 'test', executive_summary: 'One issue to review.', finding_groups: [], opportunity_insights: [], caveats: [] }, usage: { inputTokens: 12, outputTokens: 9 } }),
+    websignalRequest: async (path, ownerId, options = {}) => {
+      websignalCalls.push({ path, ownerId, options });
+      return { status: 202, data: { id: '66666666-6666-4666-8666-666666666666', status: 'queued', url: options.body.url } };
+    },
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -42,7 +44,7 @@ after(async () => {
   globalThis.fetch = originalFetch;
 });
 
-function reset() { reserved = []; recorded = []; scans = []; }
+function reset() { reserved = []; recorded = []; websignalCalls = []; }
 
 test('search interpretation requires a session for Groq and returns a reviewable AI draft', async () => {
   reset();
@@ -61,15 +63,19 @@ test('search interpretation requires a session for Groq and returns a reviewable
   assert.equal(recorded[0][1], 'youtube_interpretation');
 });
 
-test('website explanation performs an authenticated fresh bounded scan and returns AI separately', async () => {
+test('website explanation queues the canonical authenticated WebSignal scan', async () => {
   reset();
   const response = await originalFetch(`${baseUrl}/api/website-intelligence/analyze`, { method: 'POST', headers: { 'content-type': 'application/json', cookie: 'leadsense_at=valid-session' }, body: JSON.stringify({ url: 'https://public.example/', pageLimit: 10 }) });
   const body = await response.json();
-  assert.equal(response.status, 200);
-  assert.equal(body.aiStatus, 'ready');
-  assert.equal(body.findings[0].id, 'mobile');
-  assert.equal(body.aiAnalysis.provider, 'groq');
-  assert.deepEqual(scans, ['https://public.example/']);
-  assert.deepEqual(reserved, [{ id: userId, category: 'websignal' }]);
-  assert.equal(recorded[0][1], 'websignal');
+  assert.equal(response.status, 202);
+  assert.equal(body.schemaVersion, 2);
+  assert.equal(body.reportStatus, 'queued');
+  assert.equal(body.aiStatus, 'queued_with_scan');
+  assert.equal(body.url, 'https://public.example/');
+  assert.deepEqual(websignalCalls, [{ path: '/api/scans', ownerId: userId, options: {
+    method: 'POST', body: { url: 'https://public.example/', max_pages: 10, idempotency_key: websignalCalls[0]?.options.body.idempotency_key },
+  } }]);
+  assert.match(websignalCalls[0].options.body.idempotency_key, /^compat-ai-/);
+  assert.deepEqual(reserved, []);
+  assert.deepEqual(recorded, []);
 });

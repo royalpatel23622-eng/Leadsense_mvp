@@ -25,13 +25,24 @@ test('Website interpretation accepts only finding and opportunity IDs from the s
 test('YouTube interpretation only retains query-grounded countries, service, numbers, and terms', async () => {
   const query = 'I do video editing for gaming channels in US with 5k to 100k subscribers';
   const deterministic = interpretSearchQuery(query);
-  const valid = { searchTerms: 'gaming', service: 'Video editing', declaredCountries: ['US'], minSubscribers: 5000, maxSubscribers: 100000, requestedCount: deterministic.filters.requestedCount };
+  const valid = { searchTerms: 'gaming', queryVariations: ['gaming video editing', 'gaming channels editing'], service: 'Video editing', declaredCountries: ['US'], minSubscribers: 5000, maxSubscribers: 100000, requestedCount: deterministic.filters.requestedCount };
   const result = await interpretYoutubeSearch(query, deterministic, { apiKey: 'test', fetchImpl: groq(valid) });
   assert.equal(result.result.filters.service, 'Video editing');
   assert.deepEqual(result.result.filters.declaredCountries, ['US']);
+  assert.equal(result.result.originalQuery, query);
+  assert.deepEqual(result.result.queryVariations, ['gaming', 'gaming video editing', 'gaming channels editing']);
   await assert.rejects(interpretYoutubeSearch(query, deterministic, { apiKey: 'test', fetchImpl: groq({ ...valid, declaredCountries: ['CA'] }) }), error => error.code === 'AI_UNGROUNDED_RESPONSE');
   await assert.rejects(interpretYoutubeSearch(query, deterministic, { apiKey: 'test', fetchImpl: groq({ ...valid, maxSubscribers: 200000 }) }), error => error.code === 'AI_UNGROUNDED_RESPONSE');
   await assert.rejects(interpretYoutubeSearch(query, deterministic, { apiKey: 'test', fetchImpl: groq({ ...valid, searchTerms: 'gaming minecraft' }) }), error => error.code === 'AI_UNGROUNDED_RESPONSE');
+  await assert.rejects(interpretYoutubeSearch(query, deterministic, { apiKey: 'test', fetchImpl: groq({ ...valid, queryVariations: ['minecraft gaming', 'gaming editing'] }) }), error => error.code === 'AI_UNGROUNDED_RESPONSE');
+});
+
+test('deterministic YouTube interpretation keeps the original description and gives one safe fallback phrase', async () => {
+  const { deterministicYoutubeDraft } = await import('../lib/ai-intelligence.mjs');
+  const query = 'video editing for gaming creators';
+  const result = deterministicYoutubeDraft(query, interpretSearchQuery(query));
+  assert.equal(result.originalQuery, query);
+  assert.deepEqual(result.queryVariations, [result.filters.searchTerms || query]);
 });
 
 test('fallback messages cover missing AI quota migration and keep deterministic feature available', () => {

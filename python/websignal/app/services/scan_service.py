@@ -22,6 +22,8 @@ from app.intelligence.recommendations import deterministic_summary
 from app.intelligence.report import build_limitations, build_report, compute_health
 from app.security import UnsafeURLError, assert_public_url
 from app.services.visuals import build_visuals, content_brief, remove_shots
+from app.services.pagespeed import PageSpeedConfig, fetch_pagespeed_pair
+from app.services.crux import CruxConfig, fetch_crux_pair
 
 logger = logging.getLogger("websignal")
 ACTIVE = ("queued", "running")
@@ -144,11 +146,22 @@ class ScanService:
                     self._update(scan_id, status="failed", stage="failed", progress=100, finished_at=_now(),
                                  error=f"The website could not be reached ({ctx.fetch_error}).", status_message="Website unreachable")
                     return
+                # Optional external lab measurement. A missing key or provider
+                # failure is represented in the report and never aborts scans.
+                pagespeed = await fetch_pagespeed_pair(ctx.final_url or url, PageSpeedConfig(
+                    api_key=self.s.pagespeed_api_key,
+                    timeout_seconds=self.s.pagespeed_timeout_seconds,
+                ))
+                crux = await fetch_crux_pair(ctx.final_url or url, CruxConfig(
+                    enabled=self.s.crux_enabled,
+                    api_key=self.s.crux_api_key,
+                    timeout_seconds=self.s.crux_timeout_seconds,
+                ))
                 await self._progress(scan_id)("analysis", 80, "Detecting signals")
                 signals = run_signal_detection(ctx)
                 log("info", f"{len(signals)} signal(s) detected")
                 await self._progress(scan_id)("opportunities", 88, "Building opportunities")
-                opps = run_opportunity_engine(ctx, signals)
+                opps = run_opportunity_engine(ctx, signals, self.s.service_profiles)
                 log("info", f"{len(opps)} opportunity(ies) identified")
                 scan_meta = {"id": scan_id, "url": url}
                 ctx.business = detect_business(ctx)
@@ -156,7 +169,8 @@ class ScanService:
                 visuals = build_visuals(scan_id, ctx, signals, self.s.screenshots_dir)
                 log("info", f"Business profile: {ctx.business['label']} (confidence {ctx.business['confidence']}); {len(visuals)} annotated screenshot(s)")
                 extras = {"business_profile": ctx.business, "feature_inventory": ctx.feature_inventory, "visual": visuals, "content_brief": content_brief(ctx),
-                          "feature_suggestions": {"rule_based": suggest_features(ctx.business, ctx.feature_inventory, signals), "ai": None}}
+                          "feature_suggestions": {"rule_based": suggest_features(ctx.business, ctx.feature_inventory, signals), "ai": None},
+                          "pagespeed_insights": pagespeed, "crux_field_data": crux}
                 report = build_report(scan=scan_meta, ctx=ctx, signals=signals, opps=opps, ai=None, ai_status="pending", ai_error=None, extras=extras)
                 report["overview"]["summary"] = deterministic_summary(ctx.host, signals, opps, len(ctx.pages), report["technical_health"])
                 await self._progress(scan_id)("ai", 92, "Running AI interpretation")

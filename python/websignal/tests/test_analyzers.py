@@ -54,6 +54,10 @@ async def test_every_signal_has_required_fields_and_evidence(servers, make_setti
         assert d["signal_id"].startswith("SIG-") and d["category"] in ("technical", "seo", "performance", "ux", "conversion", "technology")
         assert d["severity"] in ("low", "medium", "high", "critical") and 0 <= d["confidence"] <= 1
         assert d["evidence"].get("observation") and d["affected_pages"] >= 1 and d["detected_at"]
+        assert d["finding_id"] == d["rule_id"] == d["signal_type"] and d["rule_version"]
+        assert d["status"] and d["claim_type"] in {"observed_fact", "inferred_possibility"}
+        assert d["detection_method"] and d["observation_timestamp"] and isinstance(d["limitations"], list)
+        assert isinstance(d["affected_page_urls"], list) and isinstance(d["recommendations"], list)
 
 
 async def test_single_page_site_signals(servers, make_settings):

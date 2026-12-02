@@ -122,20 +122,45 @@ class Opportunity:
             "confirmed_problem": self.confirmed_problem, "inferred_implication": self.inferred_implication,
             "potential_opportunity": self.potential_opportunity, "purchase_intent": self.purchase_intent,
             "why_service": self.why_service, "evidence": self.evidence, "rank": self.rank,
+            "business_activity": {"status": "not_assessed", "value": None, "reason": "LeadSense has no verified business-activity data source for this recommendation."},
+            "observable_buying_signals": {"status": "not_assessed", "value": None, "reason": "A website scan does not establish that the business is shopping for or intends to buy this service."},
             "outreach_angle": self.outreach_angle, "ai_notes": self.ai_notes,
         }
 
 
-def build_opportunities(signals: list[Signal], pages_scanned: int) -> list[Opportunity]:
+def _profile(rule: Rule, profiles: dict) -> dict:
+    """Allow carefully bounded display/scoring overrides; never change evidence mapping."""
+    value = profiles.get(rule.rule_id, {}) if isinstance(profiles, dict) else {}
+    if not isinstance(value, dict):
+        return {"enabled": True, "title": rule.title, "service": rule.service, "relevance": rule.relevance, "coverage_target": rule.coverage_target}
+    relevance = value.get("relevance", rule.relevance)
+    coverage = value.get("coverage_target", rule.coverage_target)
+    if isinstance(relevance, bool) or not isinstance(relevance, (int, float)) or not 0 <= relevance <= 1:
+        relevance = rule.relevance
+    if isinstance(coverage, bool) or not isinstance(coverage, int) or not 1 <= coverage <= 20:
+        coverage = rule.coverage_target
+    title = value.get("title", rule.title)
+    service = value.get("service", rule.service)
+    if not isinstance(title, str) or not title.strip() or len(title) > 120:
+        title = rule.title
+    if not isinstance(service, str) or not service.strip() or len(service) > 120:
+        service = rule.service
+    return {"enabled": value.get("enabled") is not False, "title": title.strip(), "service": service.strip(), "relevance": float(relevance), "coverage_target": coverage}
+
+
+def build_opportunities(signals: list[Signal], pages_scanned: int, profiles: dict | None = None) -> list[Opportunity]:
     present = {s.signal_type for s in signals}
     opps: list[Opportunity] = []
     for rule in RULES:
+        profile = _profile(rule, profiles or {})
+        if not profile["enabled"]:
+            continue
         matched = [s for s in signals if s.signal_type in rule.signal_types and s.finding_type != "observation"]
         if not matched:
             continue
         if rule.requires_also and not (present & rule.requires_also):
             continue
-        res: ScoreResult = score_opportunity(matched, rule.relevance, rule.coverage_target, pages_scanned)
+        res: ScoreResult = score_opportunity(matched, profile["relevance"], profile["coverage_target"], pages_scanned)
         matched.sort(key=lambda s: (-["low", "medium", "high", "critical"].index(s.severity), s.signal_id))
         confirmed = [s for s in matched if s.finding_type == "confirmed_issue"]
         recs = [s for s in matched if s.finding_type != "confirmed_issue"]
@@ -145,7 +170,7 @@ def build_opportunities(signals: list[Signal], pages_scanned: int) -> list[Oppor
         if recs:
             parts.append("Possible (heuristic, not confirmed as a problem): " + "; ".join(s.title for s in recs[:3]) + ".")
         opps.append(Opportunity(
-            rule_id=rule.rule_id, title=rule.title, service=rule.service, score=res.total, tier=res.tier, dimensions=res.dimensions,
+            rule_id=rule.rule_id, title=profile["title"], service=profile["service"], score=res.total, tier=res.tier, dimensions=res.dimensions,
             signal_ids=[s.signal_id for s in matched], signal_types=[s.signal_type for s in matched],
             confirmed_problem=" ".join(parts), inferred_implication=rule.inferred_implication,
             potential_opportunity=rule.potential_opportunity, purchase_intent=INTENT_NOTE, why_service=rule.why_service,

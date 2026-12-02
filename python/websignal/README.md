@@ -67,7 +67,7 @@ URL → SSRF validation → robots.txt + sitemap → prioritised crawl (≤10 pa
     → optional AI interpretation (validated) → dashboard / JSON / PDF
 ```
 
-**Score** = 30% problem severity + 30% evidence confidence + 25% service relevance + 15% scope of impact. Each dimension's calculation is shown under
+**Score** = 30% problem severity + 30% evidence confidence + 25% service relevance + 15% scope of impact. Business activity and buying intent are not measured and are explicitly marked unverified; they do not contribute to the score. Each dimension's calculation is shown under
 "How this score was calculated" on every opportunity (formulas in `app/intelligence/scoring.py`).
 Tiers: 80-100 high-priority, 60-79 good, 40-59 moderate, 0-39 low.
 
@@ -82,12 +82,18 @@ Tiers: 80-100 high-priority, 60-79 good, 40-59 moderate, 0-39 low.
 * No authentication is built in: **do not expose it to the internet as-is.** Add auth (API key/JWT) and run behind a reverse proxy first.
 * Lighthouse (optional, `ENABLE_LIGHTHOUSE=true`, needs the `lighthouse` CLI) is run by an external process that does its own networking; keep it off for untrusted use.
 
+## Configurable service profiles
+
+`WEBSIGNAL_SERVICE_PROFILES` is an optional JSON object keyed by deterministic opportunity rule ID. It can override a display title or service label, enable/disable a mapped opportunity, and set relevance in `[0,1]` and a coverage target from `1` to `20`. Invalid values fall back to safe built-in defaults. These settings never change the evidence rules, create findings, or infer purchase intent. Profiles without mapped evidence remain unsupported and do not generate opportunities. No database migration is required. Business activity and observable buying signals are not assessed.
+
+CrUX is optional and disabled by default (`CRUX_ENABLED=false`). When enabled with a server-side API key, phone/desktop real-user field data is returned separately from PageSpeed Lighthouse lab data. Missing records are never filled with lab values. Production browser rendering remains disabled (`USE_BROWSER=false`) because no network-level egress isolation is configured.
+
 ## Tests
 
 ```bash
 pytest -q        # 180+ tests; no external network needed
 ```
-Covers URL security, fetcher (timeouts, redirects, size limits), crawler (robots, sitemap, page limit), every analyzer, signal integrity, opportunity mapping, scoring,
+Covers URL security, fetcher (timeouts, redirects, size limits), crawler (robots, sitemap, page limit), every analyzer, signal integrity, opportunity mapping, scoring, a 32-case synthetic offline regression matrix,
 Ollama provider against a fake Ollama server (valid, malformed, schema-violating, unavailable, injected output), and end-to-end API workflows against locally hosted sites
 (unavailable, robots-blocked, no sitemap, one page, redirects, large pages, prompt-injection site, restart recovery). The real-browser test runs only when Chromium is installed.
 

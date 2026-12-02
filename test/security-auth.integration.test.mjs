@@ -24,6 +24,7 @@ let taskRows = [];
 let upstreamCalls = [];
 let websiteScanCalls = [];
 let websiteScanOptions = [];
+let websignalCalls = [];
 
 function response(data, status = 200, headers = {}) {
   return new Response(data == null ? null : JSON.stringify(data), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -49,9 +50,10 @@ globalThis.fetch = async (input, init = {}) => {
     const owner = url.searchParams.get('user_id')?.replace(/^eq\./, '');
     const id = url.searchParams.get('id')?.replace(/^eq\./, '');
     if (init.method === 'POST') {
-      const created = { id: prospectId, ...JSON.parse(init.body) };
-      rows.push(created);
-      return response([created], 201);
+      const body = JSON.parse(init.body);
+      const created = (Array.isArray(body) ? body : [body]).map((item, index) => ({ id: index ? `22222222-2222-4222-8222-${String(rows.length + index + 1).padStart(12, '0')}` : prospectId, ...item }));
+      rows.push(...created);
+      return response(created, 201);
     }
     if (init.method === 'PATCH') {
       const row = rows.find(item => item.id === id && item.user_id === owner);
@@ -95,6 +97,9 @@ before(async () => {
     websiteScanCalls.push(website);
     websiteScanOptions.push(options);
     return { schemaVersion: 1, targetUrl: website, pagesScanned: 1, findings: [] };
+  }, websignalRequest: async (path, ownerId, options) => {
+    websignalCalls.push({ path, ownerId, options });
+    return { status: 202, data: { id: '66666666-6666-4666-8666-666666666666', status: 'queued', url: options.body.url } };
   } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -104,7 +109,7 @@ after(async () => {
   globalThis.fetch = originalFetch;
 });
 
-function reset() { rows = []; taskRows = []; upstreamCalls = []; websiteScanCalls = []; websiteScanOptions = []; revocationFail = false; rateLimitFail = false; }
+function reset() { rows = []; taskRows = []; upstreamCalls = []; websiteScanCalls = []; websiteScanOptions = []; websignalCalls = []; revocationFail = false; rateLimitFail = false; }
 
 test('signup validates its inputs and login sets secure server-managed session cookies', async () => {
   reset();
@@ -240,24 +245,29 @@ test('cross-owner prospect update returns not found and leaves the other owner r
   assert.equal(rows[0].notes, '');
 });
 
-test('website scan uses only the signed-in owner prospect website and never scans another account record', async () => {
+test('CRM website scan queues the canonical WebSignal service for only the signed-in owner prospect', async () => {
   reset();
   rows = [{ id: prospectId, user_id: userId, business_name: 'Studio Alpha', website: 'https://studio.example/' }];
   const scan = await originalFetch(`${baseUrl}/api/prospects/${prospectId}/website-scan`, { method: 'POST', headers: { cookie: 'leadsense_at=valid-access', origin: baseUrl, 'content-type': 'application/json' }, body: '{}' });
-  assert.equal(scan.status, 200);
-  assert.equal((await scan.json()).targetUrl, 'https://studio.example/');
-  assert.deepEqual(websiteScanCalls, ['https://studio.example/']);
+  assert.equal(scan.status, 202);
+  assert.equal((await scan.json()).url, 'https://studio.example/');
+  assert.equal(websiteScanCalls.length, 0);
+  assert.equal(websignalCalls.length, 1);
+  assert.equal(websignalCalls[0].path, '/api/scans');
+  assert.equal(websignalCalls[0].ownerId, userId);
+  assert.equal(websignalCalls[0].options.body.max_pages, 5);
+  assert.equal(websignalCalls[0].options.body.url, 'https://studio.example/');
 
   rows = [{ id: prospectId, user_id: otherUserId, business_name: 'Private studio', website: 'https://private.example/' }];
   const denied = await originalFetch(`${baseUrl}/api/prospects/${prospectId}/website-scan`, { method: 'POST', headers: { cookie: 'leadsense_at=valid-access', origin: baseUrl, 'content-type': 'application/json' }, body: '{}' });
   assert.equal(denied.status, 404);
-  assert.equal(websiteScanCalls.length, 1);
+  assert.equal(websignalCalls.length, 1);
 
   rows = [{ id: prospectId, user_id: userId, business_name: 'Studio without a site', website: null }];
   const missingWebsite = await originalFetch(`${baseUrl}/api/prospects/${prospectId}/website-scan`, { method: 'POST', headers: { cookie: 'leadsense_at=valid-access', origin: baseUrl, 'content-type': 'application/json' }, body: '{}' });
   assert.equal(missingWebsite.status, 400);
   assert.equal((await missingWebsite.json()).error.code, 'WEBSITE_REQUIRED');
-  assert.equal(websiteScanCalls.length, 1);
+  assert.equal(websignalCalls.length, 1);
   const dbCall = upstreamCalls.find(call => call.url.pathname.endsWith('/external_prospects'));
   assert.equal(dbCall.url.searchParams.get('user_id'), `eq.${userId}`);
 });
@@ -274,10 +284,44 @@ test('standalone Website Intelligence requires sign-in and bounds the requested 
   assert.equal(websiteScanCalls.length, 0);
 
   const scan = await originalFetch(`${baseUrl}/api/website-intelligence`, { method: 'POST', headers: { cookie: 'leadsense_at=valid-access', origin: baseUrl, 'content-type': 'application/json' }, body: JSON.stringify({ url: 'https://public.example', pageLimit: 10 }) });
-  assert.equal(scan.status, 200);
-  assert.equal((await scan.json()).targetUrl, 'https://public.example');
-  assert.deepEqual(websiteScanCalls, ['https://public.example']);
-  assert.deepEqual(websiteScanOptions, [{ pageLimit: 10 }]);
+  const body = await scan.json();
+  assert.equal(scan.status, 202);
+  assert.equal(body.url, 'https://public.example');
+  assert.equal(body.schemaVersion, 2);
+  assert.equal(body.reportStatus, 'queued');
+  assert.deepEqual(websiteScanCalls, []);
+  assert.equal(websignalCalls.length, 1);
+  assert.equal(websignalCalls[0].path, '/api/scans');
+  assert.equal(websignalCalls[0].ownerId, userId);
+  assert.equal(websignalCalls[0].options.body.max_pages, 10);
+});
+
+test('CSV prospect import validates rows, deduplicates per owner, and saves only to the signed-in account', async () => {
+  reset();
+  const responseImport = await originalFetch(`${baseUrl}/api/prospects/import-csv`, {
+    method: 'POST', headers: { cookie: 'leadsense_at=valid-access', 'content-type': 'text/csv' },
+    body: 'Business Name,Website,Category,Service,Notes\nBrightline Studio,https://brightline.example,Agency,Website redesign,"Has a slow mobile page, review later"\nBrightline Studio,https://brightline.example,Agency,Website redesign,duplicate\n,https://no-name.example,Studio,SEO,\n',
+  });
+  assert.equal(responseImport.status, 201);
+  const summary = await responseImport.json();
+  assert.equal(summary.imported, 1, JSON.stringify(summary));
+  assert.equal(summary.rowsReceived, 3);
+  assert.equal(summary.duplicates.length, 1);
+  assert.equal(summary.errors.length, 1);
+  assert.equal(summary.items[0].user_id, userId);
+  assert.equal(summary.items[0].website, 'https://brightline.example/');
+  const write = upstreamCalls.find(call => call.url.pathname.endsWith('/external_prospects') && call.method === 'POST');
+  assert.equal(write.body[0].user_id, userId);
+  assert.equal(write.body[0].notes, 'Has a slow mobile page, review later');
+});
+
+test('CSV prospect import rejects unauthenticated, oversized, wrong content type, and excessive rows', async () => {
+  const unauthenticated = await originalFetch(`${baseUrl}/api/prospects/import-csv`, { method: 'POST', headers: { 'content-type': 'text/csv' }, body: 'Business Name\nAcme' });
+  const wrongType = await originalFetch(`${baseUrl}/api/prospects/import-csv`, { method: 'POST', headers: { cookie: 'leadsense_at=valid-access', 'content-type': 'application/json' }, body: '{}' });
+  const tooMany = await originalFetch(`${baseUrl}/api/prospects/import-csv`, { method: 'POST', headers: { cookie: 'leadsense_at=valid-access', 'content-type': 'text/csv' }, body: `Business Name\n${Array.from({ length: 501 }, (_, i) => `Business ${i}`).join('\n')}` });
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(wrongType.status, 415);
+  assert.equal(tooMany.status, 400);
 });
 
 test('task create, update and delete are scoped to the signed-in user', async () => {

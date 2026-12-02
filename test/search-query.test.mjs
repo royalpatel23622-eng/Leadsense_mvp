@@ -32,6 +32,26 @@ test('identifies a requested result count and other service types', () => {
   assert.deepEqual(result.filters.declaredCountries, ['GB']);
 });
 
+test('recognizes countries across the ISO list and their full names', () => {
+  assert.deepEqual(interpretSearchQuery('Find gaming channels in Lithuania').filters.declaredCountries, ['LT']);
+  assert.deepEqual(interpretSearchQuery('Find gaming channels from Ghana').filters.declaredCountries, ['GH']);
+  assert.deepEqual(interpretSearchQuery('Find gaming channels in GH').filters.declaredCountries, ['GH']);
+  assert.deepEqual(interpretSearchQuery('Find gaming channels in the US and United Kingdom').filters.declaredCountries, ['US', 'GB']);
+});
+
+test('does not treat arbitrary uppercase or lowercase two-letter text as a country', () => {
+  assert.deepEqual(interpretSearchQuery('Find UI design channels').filters.declaredCountries, []);
+  assert.deepEqual(interpretSearchQuery('Find gaming channels in us').filters.declaredCountries, []);
+  assert.deepEqual(interpretSearchQuery('Find gaming channels about US design trends').filters.declaredCountries, []);
+});
+
+test('parses expanded creator-service categories', () => {
+  assert.equal(interpretSearchQuery('Find gaming channels who need podcast editing').filters.service, 'Podcast editing');
+  assert.equal(interpretSearchQuery('Find gaming channels who need subtitles').filters.service, 'Captions and subtitles');
+  assert.equal(interpretSearchQuery('Find gaming creators for motion graphics').filters.service, 'Motion graphics');
+  assert.equal(interpretSearchQuery('Find gaming creators for content repurposing').filters.service, 'Content repurposing');
+});
+
 test('rejects empty and oversized input', () => {
   assert.throws(() => interpretSearchQuery('  '), { code: 'INVALID_QUERY' });
   assert.throws(() => interpretSearchQuery('x'.repeat(1001)), { code: 'INVALID_QUERY' });

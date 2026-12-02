@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
@@ -8,11 +8,12 @@ import { fileURLToPath } from 'node:url';
 import { pathToFileURL } from 'node:url';
 import { interpretSearchQuery } from './lib/search-query.mjs';
 import { dedupeChannelsById, describeFilterMisses, filterByDeclaredCountry, filterByPublicSubscribers, normalizeSubscriberRange } from './lib/search-filters.mjs';
-import { isShortDurationCandidate } from './lib/youtube-metadata.mjs';
+import { isShortDurationCandidate, mapChannel } from './lib/youtube-metadata.mjs';
+import { estimateYouTubeRequests, filterChannelsByLatestUpload, filterChannelsByRawFields, normalizeDiscoveryOptions, sortChannelsByRawField } from './lib/youtube-discovery.mjs';
+import { createYouTubeClient } from './lib/youtube.mjs';
 import { attachProvenance } from './lib/creator-provenance.mjs';
 import { classifyCreatorEvidence } from './lib/creator-evidence.mjs';
-import { scanWebsite as scanPublicWebsite } from './lib/website-intelligence.mjs';
-import { interpretWebsiteScan, interpretYoutubeSearch, deterministicAiFallback } from './lib/ai-intelligence.mjs';
+import { interpretYoutubeSearch, deterministicAiFallback, deterministicYoutubeDraft } from './lib/ai-intelligence.mjs';
 import { DEFAULT_GROQ_MODEL } from './lib/groq-provider.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -123,9 +124,11 @@ function rateLimitPolicy(pathname, method) {
   if (pathname === '/api/auth/login') return { bucket: 'auth-login', limit: AUTH_LOGIN_RATE_LIMIT };
   if (pathname === '/api/auth/signup') return { bucket: 'auth-signup', limit: AUTH_SIGNUP_RATE_LIMIT };
   if (pathname === '/api/youtube/search') return { bucket: 'youtube-search', limit: YOUTUBE_SEARCH_RATE_LIMIT };
+  if (pathname === '/api/youtube/import') return { bucket: 'youtube-import', limit: YOUTUBE_INSPECT_RATE_LIMIT };
   if (pathname === '/api/youtube/inspect') return { bucket: 'youtube-inspect', limit: YOUTUBE_INSPECT_RATE_LIMIT };
   if (method === 'POST' && pathname === '/api/websignal/scans') return { bucket: 'websignal-scans', limit: WEBSIGNAL_SCAN_RATE_LIMIT };
   if (pathname === '/api/search/interpret') return { bucket: 'ai-youtube-interpret', limit: 12 };
+  if (pathname === '/api/prospects/import-csv') return { bucket: 'prospect-csv-import', limit: 8 };
   if (/^\/api\/prospects\/[0-9a-f-]{36}\/website-scan$/i.test(pathname)) return { bucket: 'website-scan', limit: 3 };
   if (pathname === '/api/website-intelligence') return { bucket: 'website-intelligence', limit: 3 };
   if (pathname === '/api/website-intelligence/analyze') return { bucket: 'ai-website-analysis', limit: 3 };
@@ -193,6 +196,57 @@ async function readJson(req, maxBytes = 64_000) {
   if (size === 0) return {};
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
   catch { throw Object.assign(new Error('Please send valid JSON.'), { status: 400, code: 'INVALID_JSON' }); }
+}
+
+async function readText(req, maxBytes = 1_000_000) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBytes) throw Object.assign(new Error('CSV file is too large. The limit is 1 MB.'), { status: 413, code: 'CSV_TOO_LARGE' });
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
+}
+
+function parseProspectCsv(text) {
+  if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('Choose a CSV file with a header row.'), { status: 400, code: 'CSV_EMPTY' });
+  const rows = [];
+  let row = [], cell = '', quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (quoted) {
+      if (char === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+      else if (char === '"') quoted = false;
+      else cell += char;
+    } else if (char === '"' && cell.length === 0) quoted = true;
+    else if (char === ',') { row.push(cell.trim()); cell = ''; }
+    else if (char === '\n' || char === '\r') {
+      if (char === '\r' && text[i + 1] === '\n') i++;
+      row.push(cell.trim()); cell = '';
+      if (row.some(value => value !== '')) rows.push(row);
+      row = [];
+      if (rows.length > 501) break;
+    } else cell += char;
+  }
+  if (quoted) throw Object.assign(new Error('The CSV has a quote that was never closed.'), { status: 400, code: 'CSV_INVALID' });
+  if (cell.length || row.length) { row.push(cell.trim()); if (row.some(value => value !== '')) rows.push(row); }
+  if (!rows.length) throw Object.assign(new Error('Choose a CSV file with a header row.'), { status: 400, code: 'CSV_EMPTY' });
+  if (rows.length > 501) throw Object.assign(new Error('CSV imports are limited to 500 business rows at a time.'), { status: 400, code: 'CSV_ROW_LIMIT' });
+  const header = rows.shift().map(value => value.toLowerCase().replace(/[\s-]+/g, '_'));
+  const nameIndex = header.findIndex(value => ['business_name', 'name', 'business'].includes(value));
+  if (nameIndex < 0) throw Object.assign(new Error('Add a Business Name column to your CSV.'), { status: 400, code: 'CSV_HEADER_REQUIRED' });
+  const index = name => header.findIndex(value => value === name);
+  return rows.map((values, line) => ({
+    line: line + 2,
+    business_name: values[nameIndex] || '',
+    website: values[index('website')] || values[index('url')] || '',
+    category: values[index('category')] || values[index('business_category')] || '',
+    target_service: values[index('target_service')] || values[index('service')] || '',
+    target_market: values[index('target_market')] || '',
+    notes: values[index('notes')] || '',
+    next_action: values[index('next_action')] || '',
+  }));
 }
 
 function requireText(value, label, max = 200) {
@@ -362,6 +416,12 @@ async function currentUsage() {
   return { calls: Number(row.search_calls || 0), limit: SEARCH_LIMIT, otherUnits: Number(row.other_units || 0), otherUnitsLimit: OTHER_UNITS_LIMIT, methods: { 'channels.list': Number(row.channels_list_calls || 0), 'videos.list': Number(row.videos_list_calls || 0), 'playlists.list': Number(row.playlists_list_calls || 0), 'playlistItems.list': Number(row.playlist_items_list_calls || 0) }, resetTimeZone: 'America/Los_Angeles', source: 'this app only' };
 }
 
+async function currentUserYoutubeApiCalls(userId) {
+  if (!databaseConfigured()) return null;
+  const rows = await dbRequest('user_daily_usage', { query: new URLSearchParams({ select: 'youtube_api_calls', user_id: `eq.${userId}`, usage_date: `eq.${quotaDatePacific()}`, limit: '1' }).toString() });
+  return Number(rows?.[0]?.youtube_api_calls || 0);
+}
+
 export function quotaDatePacific(now = new Date()) {
   const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
   const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
@@ -435,32 +495,108 @@ async function recordAiUsage(userId, category, usage, latencyMs) {
   await dbRequest('rpc/record_ai_usage_metrics', { method: 'POST', body: { p_user_id: userId, p_category: category, p_input_tokens: inputTokens, p_output_tokens: outputTokens, p_latency_ms: Math.max(0, Math.min(120_000, Math.round(Number(latencyMs) || 0))) } });
 }
 
-function parseGoogleError(status, payload) {
-  const reason = payload?.error?.errors?.[0]?.reason || '';
-  if (status === 403 && /quota|dailyLimit|rateLimit/i.test(reason)) return Object.assign(new Error('YouTube search quota is used up for now. Try again later or check your Google Cloud quota.'), { status: 429, code: 'YOUTUBE_QUOTA' });
-  if (status === 403) return Object.assign(new Error('YouTube did not accept the API key. Check that YouTube Data API v3 is enabled for the key.'), { status: 503, code: 'YOUTUBE_SETUP' });
-  if (status === 400) return Object.assign(new Error('YouTube could not use those search settings. Change the search and try again.'), { status: 400, code: 'YOUTUBE_BAD_REQUEST' });
-  return Object.assign(new Error('YouTube is temporarily unavailable. Try again shortly.'), { status: 502, code: 'YOUTUBE_UNAVAILABLE' });
+const googleGet = createYouTubeClient({ reserveCall: reserveYouTubeCall });
+
+async function enrichLatestUploads(channels, userId, usageState) {
+  const configuredLimit = Number(process.env.YOUTUBE_LATEST_UPLOAD_ENRICHMENT_LIMIT || 5);
+  const limit = Number.isSafeInteger(configuredLimit) ? Math.max(0, Math.min(10, configuredLimit)) : 5;
+  const selected = channels.slice(0, limit);
+  const warnings = [];
+  const retrievedAt = new Date().toISOString();
+  for (const channel of selected) {
+    const playlistId = channel.uploadsPlaylistId;
+    if (!playlistId) {
+      channel.latestUploadStatus = 'unavailable';
+      continue;
+    }
+    try {
+      const response = await googleGet('playlistItems', {
+        key: YOUTUBE_KEY, part: 'snippet,contentDetails', playlistId, maxResults: 1,
+        fields: 'items(contentDetails(videoId,videoPublishedAt),snippet(title,publishedAt,resourceId(videoId)))',
+      }, userId, usageState);
+      const video = response.items?.[0];
+      const videoId = video?.contentDetails?.videoId || video?.snippet?.resourceId?.videoId;
+      if (!videoId) {
+        channel.latestUploadStatus = 'not_returned';
+        continue;
+      }
+      channel.latestUpload = {
+        videoId,
+        title: typeof video.snippet?.title === 'string' ? video.snippet.title : null,
+        publishedAt: video.contentDetails?.videoPublishedAt || video.snippet?.publishedAt || null,
+        retrievedAt,
+        source: 'playlistItems.list',
+      };
+      channel.latestUploadStatus = 'available';
+    } catch (error) {
+      channel.latestUploadStatus = 'unavailable';
+      warnings.push(error.message || 'Latest upload details could not be retrieved.');
+      // A rate/quota/deadline failure applies to the remaining shortlist too.
+      if (['DAILY_YOUTUBE_QUOTA_LIMIT', 'USER_DAILY_YOUTUBE_API_LIMIT', 'YOUTUBE_QUOTA', 'YOUTUBE_SETUP', 'YOUTUBE_TIMEOUT'].includes(error.code)) {
+        for (const remaining of selected.slice(selected.indexOf(channel) + 1)) remaining.latestUploadStatus = 'unavailable';
+        break;
+      }
+    }
+  }
+  return { channels, warnings: [...new Set(warnings)] };
 }
 
-async function googleGet(resource, params, userId, usageState) {
-  const remainingMs = usageState?.deadlineAt ? usageState.deadlineAt - Date.now() : 15_000;
-  if (remainingMs <= 0) throw Object.assign(new Error('The YouTube request took too long. Your current results are shown as partial.'), { status: 504, code: 'YOUTUBE_TIMEOUT' });
-  if (resource !== 'search') {
-    const method = resource === 'playlistItems' ? 'playlistItems.list' : `${resource}.list`;
-    await reserveYouTubeCall(method, userId, usageState);
+function describeRawFilterMisses(channel, options) {
+  const reasons = [];
+  const checks = [
+    ['minViews', 'totalViews', value => `Below ${options.minViews} total views`],
+    ['maxViews', 'totalViews', value => `Above ${options.maxViews} total views`],
+    ['minVideoCount', 'videoCount', value => `Below ${options.minVideoCount} videos`],
+    ['maxVideoCount', 'videoCount', value => `Above ${options.maxVideoCount} videos`],
+  ];
+  for (const [key, field, message] of checks) {
+    if (options[key] == null) continue;
+    const value = channel[field] == null ? null : Number(channel[field]);
+    if (value == null || !Number.isFinite(value)) {
+      if (!options.includeUnknownMetrics) reasons.push(`No public ${field === 'totalViews' ? 'view count' : 'video count'}`);
+    } else if ((key.startsWith('min') && value < options[key]) || (key.startsWith('max') && value > options[key])) reasons.push(message(value));
   }
-  const url = new URL(`https://www.googleapis.com/youtube/v3/${resource}`);
-  for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
-  const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(Math.max(1, Math.min(15_000, remainingMs))) }).catch(error => {
-    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw Object.assign(new Error('YouTube did not respond before the request timed out.'), { status: 504, code: 'YOUTUBE_TIMEOUT' });
-    throw error;
-  });
-  let payload;
-  try { payload = await response.json(); } catch { payload = null; }
-  if (!response.ok) throw parseGoogleError(response.status, payload);
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || (payload.items != null && !Array.isArray(payload.items))) throw Object.assign(new Error('YouTube returned an unreadable response. Try the search again.'), { status: 502, code: 'YOUTUBE_INVALID_RESPONSE' });
-  return payload;
+  const created = channel.publishedAt && Number.isFinite(Date.parse(channel.publishedAt)) ? channel.publishedAt.slice(0, 10) : null;
+  if (options.createdAfter && created && created < options.createdAfter) reasons.push('Channel was created before your selected date');
+  if (options.createdBefore && created && created > options.createdBefore) reasons.push('Channel was created after your selected date');
+  if ((options.createdAfter || options.createdBefore) && !created && !options.includeUnknownMetrics) reasons.push('Channel creation date is unavailable');
+  return reasons;
+}
+
+function discoveryQueries(body, query) {
+  if (body.searchQueries == null) return [query];
+  if (!Array.isArray(body.searchQueries) || body.searchQueries.length < 1 || body.searchQueries.length > 4 || body.searchQueries.some(item => typeof item !== 'string' || item.trim().length < 1 || item.trim().length > 120)) {
+    throw Object.assign(new Error('Search variations must be a list of one to four short phrases.'), { status: 400, code: 'INVALID_SEARCH_VARIATIONS' });
+  }
+  const values = [...new Set([query, ...body.searchQueries].map(item => item.trim()).filter(Boolean))];
+  if (values.length > 4) throw Object.assign(new Error('Use no more than four search phrases at a time.'), { status: 400, code: 'INVALID_SEARCH_VARIATIONS' });
+  return values;
+}
+
+function discoverySearchCursor(raw, queryCount) {
+  if (queryCount === 1) return null;
+  if (raw == null) return { tokens: Array(queryCount).fill(null), exhausted: Array(queryCount).fill(false), nextIndex: 0 };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.tokens) || !Array.isArray(raw.exhausted) || raw.tokens.length !== queryCount || raw.exhausted.length !== queryCount || !Number.isSafeInteger(raw.nextIndex) || raw.nextIndex < 0 || raw.nextIndex >= queryCount || raw.tokens.some(token => token !== null && (typeof token !== 'string' || token.length > 300)) || raw.exhausted.some(value => typeof value !== 'boolean')) {
+    throw Object.assign(new Error('Search continuation data is invalid. Start a new search.'), { status: 400, code: 'INVALID_SEARCH_CURSOR' });
+  }
+  return { tokens: [...raw.tokens], exhausted: [...raw.exhausted], nextIndex: raw.nextIndex };
+}
+
+function takeDiscoveryQueryPage(queries, cursor, singleToken) {
+  if (!cursor) return { query: queries[0], token: singleToken, index: -1 };
+  for (let offset = 0; offset < queries.length; offset += 1) {
+    const index = (cursor.nextIndex + offset) % queries.length;
+    if (!cursor.exhausted[index]) return { query: queries[index], token: cursor.tokens[index], index };
+  }
+  return null;
+}
+
+function finishDiscoveryQueryPage(cursor, page, nextToken) {
+  if (!cursor || page.index < 0) return nextToken || null;
+  cursor.tokens[page.index] = nextToken || null;
+  cursor.exhausted[page.index] = !nextToken;
+  cursor.nextIndex = (page.index + 1) % cursor.tokens.length;
+  return cursor.exhausted.every(Boolean) ? null : 'multi-query';
 }
 
 async function youtubeSearch(body, userId) {
@@ -471,16 +607,33 @@ async function youtubeSearch(body, userId) {
   if (!Number.isSafeInteger(maxResults) || maxResults < 1 || maxResults > 50) throw Object.assign(new Error('Page size must be a whole number from 1 to 50.'), { status: 400, code: 'INVALID_PAGE_SIZE' });
   const requestedCount = body.requestedCount == null ? 20 : Number(body.requestedCount);
   if (!Number.isSafeInteger(requestedCount) || requestedCount < 1 || requestedCount > 50) throw Object.assign(new Error('Choose from 1 to 50 channels per search.'), { status: 400, code: 'INVALID_REQUESTED_COUNT' });
+  const discoveryMode = body.discoveryMode == null ? 'hybrid' : String(body.discoveryMode);
+  if (!['channels', 'recent-videos', 'hybrid'].includes(discoveryMode)) throw Object.assign(new Error('Choose channel, recent-video, or hybrid discovery.'), { status: 400, code: 'INVALID_DISCOVERY_MODE' });
+  const dateWindowDays = body.dateWindowDays == null ? 30 : Number(body.dateWindowDays);
+  if (![30, 60].includes(dateWindowDays)) throw Object.assign(new Error('Choose a recent-video window of 30 or 60 days.'), { status: 400, code: 'INVALID_DATE_WINDOW' });
+  const now = Date.now();
+  let publishedAfter = new Date(now - dateWindowDays * 24 * 60 * 60 * 1000).toISOString();
+  if (body.pageToken != null && body.publishedAfter != null) {
+    const requestedPublishedAfter = typeof body.publishedAfter === 'string' ? Date.parse(body.publishedAfter) : NaN;
+    const oldestAllowed = now - (dateWindowDays + 1) * 24 * 60 * 60 * 1000;
+    if (!Number.isFinite(requestedPublishedAfter) || requestedPublishedAfter > now || requestedPublishedAfter < oldestAllowed) {
+      throw Object.assign(new Error('The recent-upload search window is no longer valid. Start a new search.'), { status: 400, code: 'INVALID_DATE_WINDOW' });
+    }
+    publishedAfter = new Date(requestedPublishedAfter).toISOString();
+  }
   const targetMatches = requestedCount;
   // Each search.list page consumes one request from its separate quota bucket.
   // Keep each interaction bounded; the UI can ask for the next page explicitly.
   const maxSearchPages = Math.max(1, Math.min(5, Number(process.env.YOUTUBE_MAX_CANDIDATE_PAGES) || 5));
   const { min: minSubscribers, max: maxSubscribers } = normalizeSubscriberRange(body.minSubscribers, body.maxSubscribers);
+  const rawOptions = normalizeDiscoveryOptions(body);
+  const searchQueries = discoveryQueries(body, query);
+  const searchCursor = discoverySearchCursor(body.searchCursor, searchQueries.length);
   const regionCode = optionalText(body.regionCode, 2)?.toUpperCase();
   if (regionCode && !/^[A-Z]{2}$/.test(regionCode)) throw Object.assign(new Error('Choose a valid two-letter country code.'), { status: 400, code: 'INVALID_REGION' });
   const relevanceLanguage = optionalText(body.language, 2)?.toLowerCase();
   if (relevanceLanguage && !/^[a-z]{2}$/.test(relevanceLanguage)) throw Object.assign(new Error('Choose a valid two-letter language code.'), { status: 400, code: 'INVALID_LANGUAGE' });
-  let pageToken = optionalText(body.pageToken, 300);
+  let pageToken = searchCursor ? (body.pageToken === 'multi-query' ? 'multi-query' : null) : optionalText(body.pageToken, 300);
   if (body.declaredCountries != null && !Array.isArray(body.declaredCountries)) throw Object.assign(new Error('Creator-country filters must be a list of two-letter country codes.'), { status: 400, code: 'INVALID_COUNTRY_FILTER' });
   const declaredCountries = [...new Set((body.declaredCountries || []).slice(0, 20).map(code => typeof code === 'string' ? code.toUpperCase() : code))];
   if (declaredCountries.some(code => typeof code !== 'string' || !/^[A-Z]{2}$/.test(code))) throw Object.assign(new Error('Use two-letter country codes for creator-country filters.'), { status: 400, code: 'INVALID_COUNTRY_FILTER' });
@@ -496,7 +649,7 @@ async function youtubeSearch(body, userId) {
   let searchWarning = null;
   let interrupted = false;
 
-  while (pagesChecked < maxSearchPages) {
+  while (discoveryMode !== 'recent-videos' && pagesChecked < maxSearchPages) {
     let pageUsage;
     try {
       pageUsage = await reserveSearchCall(userId, userApiUsage);
@@ -510,10 +663,12 @@ async function youtubeSearch(body, userId) {
     pagesChecked += 1;
 
     let search;
+    const queryPage = takeDiscoveryQueryPage(searchQueries, searchCursor, pageToken);
+    if (!queryPage) { pageToken = null; break; }
     try {
       search = await googleGet('search', {
-        key: YOUTUBE_KEY, part: 'snippet', type: 'channel', q: query, maxResults,
-        regionCode, relevanceLanguage, pageToken,
+        key: YOUTUBE_KEY, part: 'snippet', type: 'channel', q: queryPage.query, maxResults,
+        regionCode, relevanceLanguage, pageToken: queryPage.token,
         fields: 'nextPageToken,items(id(channelId),snippet(title,description,channelId))',
     }, userId, userApiUsage);
     } catch (error) {
@@ -529,8 +684,8 @@ async function youtubeSearch(body, userId) {
       let details;
       try {
         details = await googleGet('channels', {
-          key: YOUTUBE_KEY, part: 'snippet,statistics,topicDetails', id: ids.join(','),
-          fields: 'items(id,snippet(title,description,customUrl,country,publishedAt,thumbnails(default,medium,high)),statistics(subscriberCount,viewCount,videoCount),topicDetails(topicCategories))',
+          key: YOUTUBE_KEY, part: 'snippet,statistics,contentDetails,topicDetails', id: ids.join(','),
+          fields: 'items(id,snippet(title,description,customUrl,country,publishedAt,thumbnails(default,medium,high)),statistics(subscriberCount,viewCount,videoCount),contentDetails(relatedPlaylists(uploads)),topicDetails(topicCategories))',
         }, userId, userApiUsage);
       } catch (error) {
         if (!candidatesById.size && !foundById.size) throw error;
@@ -539,64 +694,102 @@ async function youtubeSearch(body, userId) {
         break;
       }
       const detailsById = new Map((details.items || []).map(channel => [channel.id, channel]));
-      items = ids.map(id => detailsById.get(id)).filter(Boolean).map(channel => ({
-        channelId: channel.id,
-        name: channel.snippet?.title || 'Untitled channel',
-        description: channel.snippet?.description || '',
-        customUrl: channel.snippet?.customUrl || null,
-        countryCode: channel.snippet?.country || null,
-        publishedAt: channel.snippet?.publishedAt || null,
-        thumbnail: channel.snippet?.thumbnails?.medium?.url || channel.snippet?.thumbnails?.default?.url || null,
-        subscribers: channel.statistics?.subscriberCount ?? null,
-        totalViews: channel.statistics?.viewCount ?? null,
-        videoCount: channel.statistics?.videoCount ?? null,
-        topicCategories: channel.topicDetails?.topicCategories || [],
-        channelUrl: `https://www.youtube.com/channel/${encodeURIComponent(channel.id)}`,
-        fetchedAt: new Date().toISOString(),
-        source: 'YouTube Data API',
-      }));
+      items = ids.map(id => mapChannel(detailsById.get(id))).filter(Boolean);
     }
     for (const item of items) candidatesById.set(item.channelId, item);
     const countryFiltered = filterByDeclaredCountry(items.filter(item => !(excludeIndia && item.countryCode === 'IN')), declaredCountries, includeUnknown, unknownCountryOnly);
     const subscriberFiltered = filterByPublicSubscribers(countryFiltered, { min: minSubscribers, max: maxSubscribers }, body.includeUnknownSubscribers !== false);
-    for (const item of subscriberFiltered) foundById.set(item.channelId, item);
+    for (const item of filterChannelsByRawFields(subscriberFiltered, rawOptions)) foundById.set(item.channelId, item);
 
-    pageToken = nextPageToken;
+    pageToken = finishDiscoveryQueryPage(searchCursor, queryPage, nextPageToken);
     if (foundById.size >= targetMatches || !pageToken) break;
+  }
+
+  // Recent-video mode is an intentional discovery path, not a one-off fallback:
+  // each page is date-sorted and every channel is deduplicated before enrichment.
+  if (discoveryMode === 'recent-videos') {
+    if (!searchCursor) pageToken = optionalText(body.pageToken, 300);
+    while (pagesChecked < maxSearchPages) {
+      let pageUsage;
+      try { pageUsage = await reserveSearchCall(userId, userApiUsage); }
+      catch (error) {
+        if (!candidatesById.size && !foundById.size) throw error;
+        interrupted = true;
+        searchWarning = 'The app search limit was reached before the requested number of exact matches was found.';
+        break;
+      }
+      lastApiUsage = { calls: pageUsage, limit: SEARCH_LIMIT, source: 'this app only' };
+      pagesChecked += 1;
+      let search;
+      const queryPage = takeDiscoveryQueryPage(searchQueries, searchCursor, pageToken);
+      if (!queryPage) { pageToken = null; break; }
+      try {
+        search = await googleGet('search', {
+          key: YOUTUBE_KEY, part: 'snippet', type: 'video', order: 'date', publishedAfter,
+          q: queryPage.query, maxResults, regionCode, relevanceLanguage, pageToken: queryPage.token,
+          fields: 'nextPageToken,items(id(videoId),snippet(title,description,channelId,publishedAt))',
+        }, userId, userApiUsage);
+      } catch (error) {
+        if (!foundById.size && !candidatesById.size) throw error;
+        interrupted = true;
+        searchWarning = error.message || 'YouTube stopped returning more recent videos.';
+        break;
+      }
+      const nextPageToken = search.nextPageToken || null;
+      const ids = dedupeChannelsById((search.items || []).map(item => ({ channelId: item.snippet?.channelId })).filter(item => item.channelId))
+        .map(item => item.channelId).filter(id => !candidatesById.has(id) && !excludedIds.has(id));
+      if (ids.length) {
+        let details;
+        try {
+          details = await googleGet('channels', {
+            key: YOUTUBE_KEY, part: 'snippet,statistics,contentDetails,topicDetails', id: ids.join(','),
+            fields: 'items(id,snippet(title,description,customUrl,country,publishedAt,thumbnails(default,medium,high)),statistics(subscriberCount,viewCount,videoCount),contentDetails(relatedPlaylists(uploads)),topicDetails(topicCategories))',
+          }, userId, userApiUsage);
+        } catch (error) {
+          if (!foundById.size && !candidatesById.size) throw error;
+          interrupted = true;
+          searchWarning = error.message || 'YouTube could not load more channel details.';
+          break;
+        }
+        const detailsById = new Map((details.items || []).map(channel => [channel.id, channel]));
+        const videoCandidates = ids.map(id => mapChannel(detailsById.get(id))).filter(Boolean);
+        for (const item of videoCandidates) candidatesById.set(item.channelId, item);
+        const countryFiltered = filterByDeclaredCountry(videoCandidates.filter(item => !(excludeIndia && item.countryCode === 'IN')), declaredCountries, includeUnknown, unknownCountryOnly);
+        for (const item of filterChannelsByRawFields(filterByPublicSubscribers(countryFiltered, { min: minSubscribers, max: maxSubscribers }, body.includeUnknownSubscribers !== false), rawOptions)) foundById.set(item.channelId, item);
+      }
+      pageToken = finishDiscoveryQueryPage(searchCursor, queryPage, nextPageToken);
+      if (foundById.size >= targetMatches || !pageToken) break;
+    }
   }
 
   // If the channel index itself returned fewer than five candidates, try one
   // official video search page and use its channel IDs as discovery leads.
   // This costs one extra search.list call only in the low-candidate case.
-  if (candidatesById.size < targetMatches && pagesChecked < maxSearchPages) {
+  if (discoveryMode === 'hybrid' && foundById.size < targetMatches && pagesChecked < maxSearchPages && (!searchCursor || !searchCursor.exhausted.every(Boolean))) {
     try {
       const pageUsage = await reserveSearchCall(userId, userApiUsage);
       lastApiUsage = { calls: pageUsage, limit: SEARCH_LIMIT, source: 'this app only' };
       pagesChecked += 1;
+      const queryPage = takeDiscoveryQueryPage(searchQueries, searchCursor, pageToken);
+      if (!queryPage) throw Object.assign(new Error('YouTube has no remaining search pages.'), { status: 429, code: 'YOUTUBE_QUOTA' });
       const videoSearch = await googleGet('search', {
-        key: YOUTUBE_KEY, part: 'snippet', type: 'video', q: query, maxResults,
+        key: YOUTUBE_KEY, part: 'snippet', type: 'video', order: 'date', publishedAfter, q: queryPage.query, maxResults,
         regionCode, relevanceLanguage,
-        fields: 'items(snippet(channelId))',
+        pageToken: queryPage.token, fields: 'nextPageToken,items(snippet(channelId,publishedAt))',
       }, userId, userApiUsage);
+      pageToken = finishDiscoveryQueryPage(searchCursor, queryPage, videoSearch.nextPageToken || null);
       const videoChannelIds = dedupeChannelsById((videoSearch.items || []).map(item => ({ channelId: item.snippet?.channelId })).filter(item => item.channelId)).map(item => item.channelId)
         .filter(id => !candidatesById.has(id) && !excludedIds.has(id));
       if (videoChannelIds.length) {
         const details = await googleGet('channels', {
-          key: YOUTUBE_KEY, part: 'snippet,statistics,topicDetails', id: videoChannelIds.join(','),
-          fields: 'items(id,snippet(title,description,customUrl,country,publishedAt,thumbnails(default,medium,high)),statistics(subscriberCount,viewCount,videoCount),topicDetails(topicCategories))',
+          key: YOUTUBE_KEY, part: 'snippet,statistics,contentDetails,topicDetails', id: videoChannelIds.join(','),
+          fields: 'items(id,snippet(title,description,customUrl,country,publishedAt,thumbnails(default,medium,high)),statistics(subscriberCount,viewCount,videoCount),contentDetails(relatedPlaylists(uploads)),topicDetails(topicCategories))',
         }, userId, userApiUsage);
         const detailsById = new Map((details.items || []).map(channel => [channel.id, channel]));
-        const videoCandidates = videoChannelIds.map(id => detailsById.get(id)).filter(Boolean).map(channel => ({
-          channelId: channel.id, name: channel.snippet?.title || 'Untitled channel', description: channel.snippet?.description || '',
-          customUrl: channel.snippet?.customUrl || null, countryCode: channel.snippet?.country || null, publishedAt: channel.snippet?.publishedAt || null,
-          thumbnail: channel.snippet?.thumbnails?.medium?.url || channel.snippet?.thumbnails?.default?.url || null,
-          subscribers: channel.statistics?.subscriberCount ?? null, totalViews: channel.statistics?.viewCount ?? null,
-          videoCount: channel.statistics?.videoCount ?? null, topicCategories: channel.topicDetails?.topicCategories || [],
-          channelUrl: `https://www.youtube.com/channel/${encodeURIComponent(channel.id)}`, fetchedAt: new Date().toISOString(), source: 'YouTube Data API',
-        }));
+        const videoCandidates = videoChannelIds.map(id => mapChannel(detailsById.get(id))).filter(Boolean);
         for (const item of videoCandidates) candidatesById.set(item.channelId, item);
         const countryFiltered = filterByDeclaredCountry(videoCandidates.filter(item => !(excludeIndia && item.countryCode === 'IN')), declaredCountries, includeUnknown, unknownCountryOnly);
-        for (const item of filterByPublicSubscribers(countryFiltered, { min: minSubscribers, max: maxSubscribers }, body.includeUnknownSubscribers !== false)) foundById.set(item.channelId, item);
+        for (const item of filterChannelsByRawFields(filterByPublicSubscribers(countryFiltered, { min: minSubscribers, max: maxSubscribers }, body.includeUnknownSubscribers !== false), rawOptions)) foundById.set(item.channelId, item);
       }
     } catch (error) {
       if (!candidatesById.size && !foundById.size) throw error;
@@ -610,7 +803,7 @@ async function youtubeSearch(body, userId) {
     searchWarning = `The ${maxSearchPages}-page candidate limit was reached before the requested number of exact matches was found.`;
   }
 
-  const hasMore = Boolean(pageToken);
+  const hasMore = searchCursor ? !searchCursor.exhausted.every(Boolean) : Boolean(pageToken);
   if (!searchWarning && foundById.size < targetMatches && hasMore && pagesChecked >= maxSearchPages) {
     interrupted = true;
     searchWarning = `Found ${foundById.size} matching channel${foundById.size === 1 ? '' : 's'} after checking ${pagesChecked * maxResults} candidates. Use Load more to continue.`;
@@ -619,20 +812,27 @@ async function youtubeSearch(body, userId) {
   }
 
   const exactIds = new Set(foundById.keys());
+  const latestUploadResult = await enrichLatestUploads([...foundById.values()], userId, userApiUsage);
+  const exactItems = sortChannelsByRawField(filterChannelsByLatestUpload(latestUploadResult.channels, rawOptions), rawOptions);
   const relatedItems = foundById.size >= targetMatches ? [] : [...candidatesById.values()]
     .filter(item => !exactIds.has(item.channelId))
     .map(item => ({ ...item, relatedReasons: describeFilterMisses(item, {
       countryCodes: declaredCountries, includeUnknown, unknownOnly: unknownCountryOnly, excludeIndia,
       min: minSubscribers, max: maxSubscribers, includeUnknownSubscribers: body.includeUnknownSubscribers !== false,
-    }) }));
+    }).concat(describeRawFilterMisses(item, rawOptions)) }))
+    .filter(item => item.relatedReasons.length > 0);
+  const sortedRelatedItems = sortChannelsByRawField(relatedItems, rawOptions);
 
   return {
-    items: [...foundById.values()],
-    relatedItems,
-    nextPageToken: pageToken,
+    items: exactItems,
+    enrichmentWarnings: latestUploadResult.warnings,
+    relatedItems: sortedRelatedItems,
+    nextPageToken: hasMore ? (searchCursor ? 'multi-query' : pageToken) : null,
+    searchCursor: searchCursor ? { tokens: searchCursor.tokens, exhausted: searchCursor.exhausted, nextIndex: searchCursor.nextIndex } : null,
     searchPages: pagesChecked,
     requestedCount,
-    exactMatchCount: foundById.size,
+    publishedAfter,
+    exactMatchCount: exactItems.length,
     candidateCount: candidatesById.size,
     inspectedCount: candidatesById.size,
     inspectedChannelIds: [...candidatesById.keys()],
@@ -642,11 +842,100 @@ async function youtubeSearch(body, userId) {
     hasMore,
     targetMatches,
     searchWarning,
-    filtersApplied: { query, minSubscribers, maxSubscribers, declaredCountries, unknownCountryOnly, excludeIndia },
-    filterSummary: { regionCode: regionCode || null, declaredCountries, includeUnknownCountry: includeUnknown, unknownCountryOnly, minSubscribers, maxSubscribers, includeUnknownSubscribers: body.includeUnknownSubscribers !== false, requestedCount, pageSize: maxResults },
+    filtersApplied: { query, searchQueries, minSubscribers, maxSubscribers, declaredCountries, unknownCountryOnly, excludeIndia, discoveryMode, dateWindowDays, ...rawOptions },
+    filterSummary: { regionCode: regionCode || null, declaredCountries, includeUnknownCountry: includeUnknown, unknownCountryOnly, minSubscribers, maxSubscribers, includeUnknownSubscribers: body.includeUnknownSubscribers !== false, requestedCount, pageSize: maxResults, discoveryMode, dateWindowDays, ...rawOptions },
     usage: lastApiUsage,
     userApiUsage: { ...userApiUsage, limit: USER_DAILY_API_CALL_LIMIT },
   };
+}
+
+function parseYouTubeImportInput(input) {
+  const value = typeof input === 'string' ? input.trim() : '';
+  if (!value || value.length > 500) throw Object.assign(new Error('Enter a YouTube channel URL, handle, or channel ID.'), { code: 'INVALID_CHANNEL_INPUT' });
+  if (/^UC[a-zA-Z0-9_-]{22}$/.test(value)) return { kind: 'id', value };
+  if (value.startsWith('@')) {
+    if (!/^@[\p{L}\p{N}._-]{3,30}$/u.test(value)) throw Object.assign(new Error('That YouTube handle does not look valid.'), { code: 'INVALID_CHANNEL_INPUT' });
+    return { kind: 'handle', value };
+  }
+  let url;
+  try { url = new URL(value); } catch { throw Object.assign(new Error('Use a full YouTube channel URL, @handle, or channel ID.'), { code: 'INVALID_CHANNEL_INPUT' }); }
+  const host = url.hostname.toLowerCase().replace(/^www\./, '');
+  if (!['youtube.com', 'm.youtube.com'].includes(host) || url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443')) {
+    throw Object.assign(new Error('Only secure youtube.com channel links are supported.'), { code: 'INVALID_CHANNEL_INPUT' });
+  }
+  let path;
+  try { path = decodeURIComponent(url.pathname); } catch { throw Object.assign(new Error('That YouTube channel URL is malformed.'), { code: 'INVALID_CHANNEL_INPUT' }); }
+  const channel = path.match(/^\/channel\/(UC[a-zA-Z0-9_-]{22})\/?$/);
+  if (channel) return { kind: 'id', value: channel[1] };
+  const handle = path.match(/^\/@([\p{L}\p{N}._-]{3,30})\/?$/u);
+  if (handle) return { kind: 'handle', value: `@${handle[1]}` };
+  const username = path.match(/^\/user\/([A-Za-z0-9._-]{1,50})\/?$/);
+  if (username) return { kind: 'username', value: username[1] };
+  throw Object.assign(new Error('Supported channel links use /channel/ID, /@handle, or the legacy /user/name format.'), { code: 'INVALID_CHANNEL_INPUT' });
+}
+
+async function youtubeImportChannels(body, userId) {
+  if (!YOUTUBE_KEY) throw Object.assign(new Error('Live YouTube search is not set up yet. Add YOUTUBE_API_KEY on the server, then restart the app.'), { status: 503, code: 'YOUTUBE_NOT_CONFIGURED' });
+  if (!Array.isArray(body.inputs) || body.inputs.length < 1 || body.inputs.length > 50) throw Object.assign(new Error('Paste between 1 and 50 channel URLs, handles, or IDs.'), { status: 400, code: 'INVALID_IMPORT_INPUT' });
+  const items = new Map();
+  const issues = [];
+  const unique = new Map();
+  for (const input of body.inputs) {
+    try {
+      const ref = parseYouTubeImportInput(input);
+      const normalizedValue = ref.kind === 'id' ? ref.value : ref.value.toLowerCase();
+      const key = `${ref.kind}:${normalizedValue}`;
+      if (unique.has(key)) issues.push({ input, status: 'duplicate', message: 'This channel was already included.' });
+      else unique.set(key, { input, ...ref });
+    } catch (error) { issues.push({ input: String(input ?? '').slice(0, 500), status: 'invalid', message: error.message }); }
+  }
+  const references = [...unique.values()];
+  const userApiUsage = { calls: 0, deadlineAt: Date.now() + YOUTUBE_OPERATION_TIMEOUT_MS };
+  const detailsParams = { key: YOUTUBE_KEY, part: 'snippet,statistics,contentDetails,topicDetails', fields: 'items(id,snippet(title,description,customUrl,country,publishedAt,thumbnails(default,medium,high)),statistics(subscriberCount,viewCount,videoCount),contentDetails(relatedPlaylists(uploads)),topicDetails(topicCategories))' };
+  const isQuotaLimit = error => error.code === 'DAILY_YOUTUBE_QUOTA_LIMIT' || error.code === 'USER_DAILY_YOUTUBE_API_LIMIT';
+  const isQuotaSetupError = error => ['QUOTA_MIGRATION_REQUIRED', 'QUOTA_DATABASE_REQUIRED', 'DATABASE_ERROR'].includes(error.code);
+  const resolveError = (input, error) => issues.push({ input, status: isQuotaLimit(error) ? 'limit_reached' : 'unavailable', message: error.message || 'YouTube could not verify this channel.' });
+
+  const idRefs = references.filter(ref => ref.kind === 'id');
+  for (let offset = 0; offset < idRefs.length; offset += 50) {
+    const batch = idRefs.slice(offset, offset + 50);
+    try {
+      const response = await googleGet('channels', { ...detailsParams, id: batch.map(ref => ref.value).join(',') }, userId, userApiUsage);
+      const found = new Map((response.items || []).map(channel => [channel.id, mapChannel(channel)]));
+      for (const ref of batch) {
+        const item = found.get(ref.value);
+        if (item) items.set(item.channelId, item);
+        else issues.push({ input: ref.input, status: 'unavailable', message: 'YouTube did not return a public channel for this ID.' });
+      }
+    } catch (error) {
+      if (isQuotaSetupError(error)) throw error;
+      for (const ref of batch) resolveError(ref.input, error);
+      if (isQuotaLimit(error) || Date.now() >= userApiUsage.deadlineAt) {
+        for (const remaining of idRefs.slice(offset + batch.length)) issues.push({ input: remaining.input, status: 'limit_reached', message: 'The import stopped because the request limit or time limit was reached.' });
+        break;
+      }
+    }
+  }
+
+  const resolvableRefs = references.filter(item => item.kind !== 'id');
+  for (let index = 0; index < resolvableRefs.length; index++) {
+    const ref = resolvableRefs[index];
+    try {
+      const response = await googleGet('channels', { ...detailsParams, [ref.kind === 'handle' ? 'forHandle' : 'forUsername']: ref.value }, userId, userApiUsage);
+      const item = mapChannel(response.items?.[0]);
+      if (item) items.set(item.channelId, item);
+      else issues.push({ input: ref.input, status: 'unavailable', message: 'YouTube did not resolve this handle or legacy username to a public channel.' });
+    } catch (error) {
+      if (isQuotaSetupError(error)) throw error;
+      resolveError(ref.input, error);
+      if (isQuotaLimit(error) || Date.now() >= userApiUsage.deadlineAt) {
+        for (const remaining of resolvableRefs.slice(index + 1)) issues.push({ input: remaining.input, status: 'limit_reached', message: 'The import stopped because the request limit or time limit was reached.' });
+        break;
+      }
+    }
+  }
+
+  return { items: [...items.values()], issues, requestedCount: body.inputs.length, importedCount: items.size, complete: issues.length === 0, userApiUsage: { ...userApiUsage, limit: USER_DAILY_API_CALL_LIMIT } };
 }
 
 async function youtubeChannelInspection(body, userId) {
@@ -659,7 +948,7 @@ async function youtubeChannelInspection(body, userId) {
   if (!channel) throw Object.assign(new Error('YouTube could not find that public channel.'), { status: 404, code: 'CHANNEL_NOT_FOUND' });
   const uploadsPlaylist = channel.contentDetails?.relatedPlaylists?.uploads;
   const channelRetrievedAt = new Date().toISOString();
-  const baseChannel = { channelId, name: channel.snippet?.title || 'Untitled channel', description: channel.snippet?.description || '', customUrl: channel.snippet?.customUrl || null, countryCode: channel.snippet?.country || null, publishedAt: channel.snippet?.publishedAt || null, thumbnail: channel.snippet?.thumbnails?.high?.url || channel.snippet?.thumbnails?.medium?.url || channel.snippet?.thumbnails?.default?.url || null, subscribers: channel.statistics?.subscriberCount ?? null, totalViews: channel.statistics?.viewCount ?? null, videoCount: channel.statistics?.videoCount ?? null, topicCategories: channel.topicDetails?.topicCategories || [], channelUrl: `https://www.youtube.com/channel/${encodeURIComponent(channelId)}` };
+  const baseChannel = mapChannel(channel, { retrievedAt: channelRetrievedAt });
   const channelProfile = attachProvenance(baseChannel, ['channelId','name','description','customUrl','countryCode','publishedAt','thumbnail','subscribers','totalViews','videoCount','topicCategories'], {
     retrievedAt: channelRetrievedAt, method: 'channels.list', sourceId: `channels.list:${channelId}`,
     labels: { publishedAt: 'Channel creation date' },
@@ -987,16 +1276,16 @@ async function handleApi(req, res, url, services = {}) {
     const body = await readJson(req, 4_000);
     const query = requireText(body.query, 'Search description', 1000);
     const deterministic = interpretSearchQuery(query);
-    if (!aiConfigured()) return send(res, 200, { ...deterministic, aiStatus: 'not_configured', aiNotice: 'AI is not configured. These draft filters were made with the built-in text helper.' });
+    if (!aiConfigured()) return send(res, 200, { ...deterministicYoutubeDraft(query, deterministic), aiStatus: 'not_configured', aiNotice: 'AI is not configured. These draft filters were made with the built-in text helper.' });
     const user = await currentUser(req, res);
-    if (!user) return send(res, 200, { ...deterministic, aiStatus: 'sign_in_required', aiNotice: 'Sign in to use AI search interpretation. These draft filters were made with the built-in text helper.' });
+    if (!user) return send(res, 200, { ...deterministicYoutubeDraft(query, deterministic), aiStatus: 'sign_in_required', aiNotice: 'Sign in to use AI search interpretation. These draft filters were made with the built-in text helper.' });
     const reserve = services.reserveAiUsage || reserveAiUsage;
     const record = services.recordAiUsage || recordAiUsage;
     let quota;
     try { quota = await reserve(user.id, 'youtube_interpretation'); }
     catch (error) {
       const fallback = deterministicAiFallback(error);
-      return send(res, 200, { ...deterministic, aiStatus: 'fallback', aiNotice: fallback.message, aiErrorCode: fallback.code });
+      return send(res, 200, { ...deterministicYoutubeDraft(query, deterministic), aiStatus: 'fallback', aiNotice: fallback.message, aiErrorCode: fallback.code });
     }
     const startedAt = Date.now();
     let usage = null;
@@ -1008,8 +1297,51 @@ async function handleApi(req, res, url, services = {}) {
     } catch (error) {
       usage = error.usage || null;
       const fallback = deterministicAiFallback(error);
-      return send(res, 200, { ...deterministic, aiStatus: 'fallback', aiNotice: fallback.message, aiErrorCode: fallback.code, aiUsage: quota });
+      return send(res, 200, { ...deterministicYoutubeDraft(query, deterministic), aiStatus: 'fallback', aiNotice: fallback.message, aiErrorCode: fallback.code, aiUsage: quota });
     } finally { await Promise.resolve(record(user.id, 'youtube_interpretation', usage, Date.now() - startedAt)).catch(() => {}); }
+  }
+
+  if (pathname === '/api/youtube/estimate' && method === 'POST') {
+    const user = await currentUser(req, res);
+    if (!user) return safeError(res, 401, 'AUTH_REQUIRED', 'Sign in to estimate a YouTube search.');
+    const body = await readJson(req, 4_000);
+    const requestedCount = body.requestedCount == null ? 20 : Number(body.requestedCount);
+    if (!Number.isSafeInteger(requestedCount) || requestedCount < 1 || requestedCount > 50) return safeError(res, 400, 'INVALID_REQUESTED_COUNT', 'Choose from 1 to 50 channels per search.');
+    normalizeDiscoveryOptions(body);
+    const discoveryMode = ['channels', 'recent-videos', 'hybrid'].includes(body.discoveryMode) ? body.discoveryMode : 'hybrid';
+    const estimatePhrases = [...new Set([body.query, ...(Array.isArray(body.searchQueries) ? body.searchQueries : [])].filter(value => typeof value === 'string').map(value => value.trim().toLowerCase()).filter(Boolean))];
+    const estimate = estimateYouTubeRequests({ requestedCount, pageSize: 50, maxSearchPages: Number(process.env.YOUTUBE_MAX_CANDIDATE_PAGES) || 5, discoveryMode, latestUploadLimit: Number(process.env.YOUTUBE_LATEST_UPLOAD_ENRICHMENT_LIMIT) || 5, searchPhraseCount: Math.max(1, estimatePhrases.length) });
+    let usage;
+    let userCalls;
+    try {
+      [usage, userCalls] = await Promise.all([currentUsage(), currentUserYoutubeApiCalls(user.id)]);
+    } catch (error) {
+      return safeError(res, 503, 'QUOTA_STATUS_UNAVAILABLE', 'Could not check the current app usage limits. Try again before starting the search.');
+    }
+    const userRemaining = userCalls == null ? null : Math.max(0, USER_DAILY_API_CALL_LIMIT - userCalls);
+    return send(res, 200, {
+      ...estimate,
+      partialResultReasons: [
+        'Selected country and public-count filters can exclude candidates.',
+        'YouTube may return fewer candidates than requested, and some channel fields can be hidden.',
+        'The search page cap and daily app limits can stop a search before it reaches the requested count.',
+      ],
+      appAllowance: {
+        searchRemaining: Math.max(0, SEARCH_LIMIT - usage.calls), searchLimit: SEARCH_LIMIT,
+        otherMethodCallsRemaining: Math.max(0, OTHER_UNITS_LIMIT - usage.otherUnits), otherMethodCallLimit: OTHER_UNITS_LIMIT,
+        userApiCallsRemaining: userRemaining, userApiCallLimit: USER_DAILY_API_CALL_LIMIT,
+        source: usage.source, resetTimeZone: usage.resetTimeZone || 'America/Los_Angeles',
+      },
+    });
+  }
+
+  if (pathname === '/api/youtube/import' && method === 'POST') {
+    const user = await currentUser(req, res);
+    if (!user) return safeError(res, 401, 'AUTH_REQUIRED', 'Sign in to import channel details.');
+    const body = await readJson(req, 32_000);
+    const result = await youtubeImportChannels(body, user.id);
+    result.youtubeUsage = await currentUsage().catch(() => null);
+    return send(res, 200, result);
   }
 
   if (pathname === '/api/youtube/search' && method === 'POST') {
@@ -1018,7 +1350,7 @@ async function handleApi(req, res, url, services = {}) {
     const body = await readJson(req);
     const userLimit = Number(user.search_limit_override) || USER_DAILY_SEARCH_LIMIT;
     const userCalls = await reserveUserSearch(user.id, userLimit);
-    const record = { user_id: user.id, query: requireText(body.query, 'Search phrase', 120), filters: { regionCode: body.regionCode || null, minSubscribers: body.minSubscribers ?? null, maxSubscribers: body.maxSubscribers ?? null, includeUnknownSubscribers: body.includeUnknownSubscribers !== false, includeUnknownCountry: body.includeUnknown !== false, declaredCountries: body.declaredCountries || [], unknownCountryOnly: body.unknownCountryOnly === true, service: body.service || null, requestedCount: body.requestedCount ?? 20, pageSize: body.pageSize ?? body.maxResults ?? 50 }, status: 'running', started_at: new Date().toISOString() };
+    const record = { user_id: user.id, query: requireText(body.query, 'Search phrase', 120), filters: { regionCode: body.regionCode || null, minSubscribers: body.minSubscribers ?? null, maxSubscribers: body.maxSubscribers ?? null, includeUnknownSubscribers: body.includeUnknownSubscribers !== false, includeUnknownCountry: body.includeUnknown !== false, includeUnknownMetrics: body.includeUnknownMetrics !== false, declaredCountries: body.declaredCountries || [], unknownCountryOnly: body.unknownCountryOnly === true, service: body.service || null, requestedCount: body.requestedCount ?? 20, pageSize: body.pageSize ?? body.maxResults ?? 50, searchQueries: Array.isArray(body.searchQueries) ? body.searchQueries.slice(0, 4) : [], sortBy: body.sortBy || 'youtubeOrder', sortDirection: body.sortDirection || 'desc', minViews: body.minViews ?? null, maxViews: body.maxViews ?? null, minVideoCount: body.minVideoCount ?? null, maxVideoCount: body.maxVideoCount ?? null, createdAfter: body.createdAfter ?? null, createdBefore: body.createdBefore ?? null, latestUploadAfter: body.latestUploadAfter ?? null, latestUploadBefore: body.latestUploadBefore ?? null }, status: 'running', started_at: new Date().toISOString() };
     const created = await dbRequest('discovery_searches', { method: 'POST', body: record, prefer: 'return=representation' });
     const searchId = created?.[0]?.id;
     let result;
@@ -1235,6 +1567,28 @@ async function handleApi(req, res, url, services = {}) {
     const rows = await dbRequest('external_prospects', { method: 'POST', body: row, prefer: 'return=representation' });
     return send(res, 201, rows?.[0] || null);
   }
+  if (pathname === '/api/prospects/import-csv' && method === 'POST') {
+    const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (contentType !== 'text/csv' && contentType !== 'application/csv') return safeError(res, 415, 'CSV_CONTENT_TYPE_REQUIRED', 'Upload a CSV file as text/csv.');
+    const parsed = parseProspectCsv(await readText(req));
+    const existing = await dbRequest('external_prospects', { query: new URLSearchParams({ select: 'business_name,website', user_id: `eq.${actor.id}`, limit: '1000' }).toString() });
+    const normalizeWebsite = value => { if (!value) return ''; try { const u = new URL(value); return `${u.protocol}//${u.host}${u.pathname.replace(/\/$/, '')}`.toLowerCase(); } catch { return ''; } };
+    const keyFor = row => normalizeWebsite(row.website) || `name:${row.business_name.trim().toLowerCase()}`;
+    const seen = new Set((existing || []).map(keyFor));
+    const insert = [], errors = [], duplicates = [];
+    for (const row of parsed) {
+      try {
+        const prepared = prospectInput(row);
+        if (prepared.website && (new URL(prepared.website).hostname === 'localhost' || !new URL(prepared.website).hostname.includes('.'))) throw Object.assign(new Error('Use a public business website URL.'), { status: 400 });
+        const key = keyFor(prepared);
+        if (seen.has(key)) { duplicates.push({ row: row.line, business_name: prepared.business_name }); continue; }
+        seen.add(key);
+        insert.push({ ...prepared, user_id: actor.id, stage: 'New Prospect', updated_at: new Date().toISOString() });
+      } catch (error) { errors.push({ row: row.line, message: error.message || 'This row is invalid.' }); }
+    }
+    const created = insert.length ? await dbRequest('external_prospects', { method: 'POST', body: insert, prefer: 'return=representation' }) : [];
+    return send(res, 201, { imported: created?.length || 0, duplicates, errors, rowsReceived: parsed.length, complete: !duplicates.length && !errors.length, items: created || [] });
+  }
   const websiteScanMatch = pathname.match(/^\/api\/prospects\/([0-9a-f-]{36})\/website-scan$/i);
   if (websiteScanMatch && method === 'POST') {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(websiteScanMatch[1])) return safeError(res, 400, 'INVALID_ID', 'That prospect id is not valid.');
@@ -1242,9 +1596,17 @@ async function handleApi(req, res, url, services = {}) {
     const prospect = rows?.[0];
     if (!prospect) return safeError(res, 404, 'NOT_FOUND', 'That prospect could not be found in your workspace.');
     if (!prospect.website) return safeError(res, 400, 'WEBSITE_REQUIRED', 'Add and save a public website address to this prospect first.');
-    const scan = services.scanWebsite || scanPublicWebsite;
-    const report = await scan(prospect.website);
-    return send(res, 200, { ...report, prospect: { id: prospect.id, name: prospect.business_name } });
+    try {
+      const runWebsignal = services.websignalRequest || websignalRequest;
+      const queued = await runWebsignal('/api/scans', actor.id, { method: 'POST', body: {
+        url: prospect.website,
+        max_pages: 5,
+        idempotency_key: `crm-${prospect.id}-${randomUUID()}`,
+      } });
+      return send(res, queued.status, { ...queued.data, prospect: { id: prospect.id, name: prospect.business_name } });
+    } catch (error) {
+      return safeError(res, error.status || 502, error.code || 'WEBSIGNAL_UNAVAILABLE', error.message || 'Website Intelligence is temporarily unavailable.');
+    }
   }
   if (pathname === '/api/website-intelligence' && method === 'POST') {
     const user = await currentUser(req, res);
@@ -1252,9 +1614,11 @@ async function handleApi(req, res, url, services = {}) {
     const body = await readJson(req, 2_000);
     if (typeof body.url !== 'string' || !body.url.trim()) return safeError(res, 400, 'WEBSITE_REQUIRED', 'Enter a public website address to scan.');
     if (body.pageLimit !== undefined && ![5, 10].includes(Number(body.pageLimit))) return safeError(res, 400, 'INVALID_PAGE_LIMIT', 'Choose a scan size of 5 or 10 pages.');
-    const scan = services.scanWebsite || scanPublicWebsite;
-    const report = await scan(body.url, { pageLimit: Number(body.pageLimit) === 10 ? 10 : 5 });
-    return send(res, 200, report);
+    try {
+      const runWebsignal = services.websignalRequest || websignalRequest;
+      const queued = await runWebsignal('/api/scans', user.id, { method: 'POST', body: { url: body.url, max_pages: Number(body.pageLimit) === 10 ? 10 : 5, idempotency_key: `compat-${randomUUID()}` } });
+      return send(res, queued.status, { ...queued.data, schemaVersion: 2, reportStatus: 'queued' });
+    } catch (error) { return safeError(res, error.status || 502, error.code || 'WEBSIGNAL_UNAVAILABLE', error.message || 'Website Intelligence is temporarily unavailable.'); }
   }
   if (pathname === '/api/website-intelligence/analyze' && method === 'POST') {
     const user = await currentUser(req, res);
@@ -1262,29 +1626,11 @@ async function handleApi(req, res, url, services = {}) {
     const body = await readJson(req, 2_000);
     if (typeof body.url !== 'string' || !body.url.trim()) return safeError(res, 400, 'WEBSITE_REQUIRED', 'Enter a public website address to analyse.');
     if (body.pageLimit !== undefined && ![5, 10].includes(Number(body.pageLimit))) return safeError(res, 400, 'INVALID_PAGE_LIMIT', 'Choose a scan size of 5 or 10 pages.');
-    if (!aiConfigured()) return send(res, 200, { aiStatus: 'not_configured', aiNotice: 'AI is not configured. Your deterministic website scan is unchanged.' });
-    const reserve = services.reserveAiUsage || reserveAiUsage;
-    const record = services.recordAiUsage || recordAiUsage;
-    let quota;
-    try { quota = await reserve(user.id, 'websignal'); }
-    catch (error) {
-      const fallback = deterministicAiFallback(error);
-      return send(res, 200, { aiStatus: 'fallback', aiNotice: fallback.message, aiErrorCode: fallback.code });
-    }
-    const scan = services.scanWebsite || scanPublicWebsite;
-    const report = await scan(body.url, { pageLimit: Number(body.pageLimit) === 10 ? 10 : 5 });
-    const startedAt = Date.now();
-    let usage = null;
     try {
-      const analyze = services.interpretWebsiteScan || interpretWebsiteScan;
-      const result = await analyze(report, { apiKey: GROQ_API_KEY, model: GROQ_MODEL, timeoutMs: AI_TIMEOUT_SECONDS * 1000, maxRetries: AI_MAX_RETRIES });
-      usage = result.usage;
-      return send(res, 200, { ...report, aiAnalysis: result.analysis, aiStatus: 'ready', aiUsage: quota });
-    } catch (error) {
-      usage = error.usage || null;
-      const fallback = deterministicAiFallback(error);
-      return send(res, 200, { ...report, aiAnalysis: null, aiStatus: 'fallback', aiNotice: fallback.message, aiErrorCode: fallback.code, aiUsage: quota });
-    } finally { await Promise.resolve(record(user.id, 'websignal', usage, Date.now() - startedAt)).catch(() => {}); }
+      const runWebsignal = services.websignalRequest || websignalRequest;
+      const queued = await runWebsignal('/api/scans', user.id, { method: 'POST', body: { url: body.url, max_pages: Number(body.pageLimit) === 10 ? 10 : 5, idempotency_key: `compat-ai-${randomUUID()}` } });
+      return send(res, queued.status, { ...queued.data, schemaVersion: 2, reportStatus: 'queued', aiStatus: aiConfigured() ? 'queued_with_scan' : 'not_configured' });
+    } catch (error) { return safeError(res, error.status || 502, error.code || 'WEBSIGNAL_UNAVAILABLE', error.message || 'Website Intelligence is temporarily unavailable.'); }
   }
   const prospectMatch = pathname.match(/^\/api\/prospects\/([0-9a-f-]{36})$/i);
   if (prospectMatch && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(prospectMatch[1])) return safeError(res, 400, 'INVALID_ID', 'That record id is not valid.');

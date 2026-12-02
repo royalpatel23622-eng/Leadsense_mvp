@@ -18,9 +18,9 @@ def run_signal_detection(ctx: SiteContext) -> list[Signal]:
     return col.build()
 
 
-def run_opportunity_engine(ctx: SiteContext, signals: list[Signal]) -> list[Opportunity]:
+def run_opportunity_engine(ctx: SiteContext, signals: list[Signal], profiles: dict | None = None) -> list[Opportunity]:
     pages = len(ctx.html_pages) or len(ctx.pages) or 1
-    opps = build_opportunities(signals, pages)
+    opps = build_opportunities(signals, pages, profiles)
     for o in opps:
         o.outreach_angle = outreach_angle(o, ctx.host)
     return opps

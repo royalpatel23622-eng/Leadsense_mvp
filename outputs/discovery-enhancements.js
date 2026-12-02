@@ -35,6 +35,7 @@ function mount() {
           <label>Channels to show<input id="requestedCountFilter" type="number" min="1" max="50" value="20"></label>
           <label class="unknown-subscriber-option"><input id="includeUnknownSubscribersFilter" type="checkbox" checked> Include channels with hidden subscriber counts</label>
         </div>
+        <p id="queryVariationPreview" class="draft-help" aria-live="polite"></p>
         <p class="draft-help">The search region is set below. A creator’s country is shown only when they declared it. Public YouTube metrics are displayed as provided; this app does not calculate opportunity scores from them.</p>
         <div id="unsupportedSearchNeeds" class="draft-help" hidden></div>
       </div>
@@ -61,6 +62,10 @@ function mount() {
       const data = await response.json();
       if (!response.ok) throw new Error(data?.error?.message || 'Could not read that description. Try a shorter phrase.');
       const filters = data.filters;
+      window.leadsenseQueryVariations = Array.isArray(data.queryVariations) ? data.queryVariations.slice(0, 4) : [filters.searchTerms].filter(Boolean);
+      window.leadsenseOriginalSearchQuery = data.originalQuery || query;
+      const variations = box.querySelector('#queryVariationPreview');
+      if (variations) variations.textContent = window.leadsenseQueryVariations.length > 1 ? `Search will rotate through ${window.leadsenseQueryVariations.length} related phrases: ${window.leadsenseQueryVariations.join(' · ')}` : `Search phrase: ${window.leadsenseQueryVariations[0] || filters.searchTerms}`;
       const aiNotice = box.querySelector('#aiInterpretNotice');
       if (aiNotice) aiNotice.textContent = data.aiStatus === 'ready'
         ? `AI draft. Review each filter before searching.`
@@ -83,6 +88,8 @@ function mount() {
       statusButton.textContent = 'Try again';
     } finally { statusButton.disabled = false; }
   });
+  box.querySelector('#searchDescription')?.addEventListener('input', () => { window.leadsenseQueryVariations = null; });
+  box.querySelector('#searchTermsFilter')?.addEventListener('input', () => { window.leadsenseQueryVariations = null; });
 
   const nativeFetch = window.fetch.bind(window);
   if (!window.__leadsenseSearchFiltersInstalled) {
@@ -105,6 +112,8 @@ function mount() {
           const includeUnknownSubscribers = document.querySelector('#includeUnknownSubscribersFilter')?.checked !== false;
           if (isSearch) {
             if (terms) body.query = terms.slice(0, 120);
+            const variations = window.leadsenseQueryVariations;
+            if (Array.isArray(variations) && variations.length) body.searchQueries = [...new Set([body.query, ...variations].map(value => String(value || '').trim()).filter(value => value.length > 0 && value.length <= 120))].slice(0, 4);
             if (service) body.service = service;
             if (min) body.minSubscribers = Number(min);
             if (max) body.maxSubscribers = Number(max);

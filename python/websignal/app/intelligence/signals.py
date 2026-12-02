@@ -95,10 +95,10 @@ CATALOG: dict[str, SignalDef] = {
     "insecure_form_action": _d("ux", "Form submits over HTTP", "A form posts data to an insecure HTTP address.", "high", 0.97),
     "javascript_rendered_content": _d("ux", "Content depends on JavaScript rendering", "Raw HTML contained little text; content only appeared after JavaScript ran.", "low", 0.8, "observation"),
     # --- conversion ---
-    "no_contact_information": _d("conversion", "No contact details detected", "No phone number, email link or address was detected on the scanned pages.", "medium", 0.8),
-    "no_enquiry_workflow": _d("conversion", "No enquiry form or booking flow detected", "No enquiry form, booking widget or messaging link was found on scanned pages (a workflow could exist behind login or on unscanned pages).", "medium", 0.7),
-    "contact_page_without_form": _d("conversion", "Contact page has no form", "A contact page was found but it contains no form, so visitors must call or email.", "low", 0.8, "possible_recommendation"),
-    "no_visible_cta": _d("conversion", "No clear call-to-action detected on homepage", "No button/link with action-oriented wording was found on the homepage.", "medium", 0.7),
+    "no_contact_information": _d("conversion", "Contact details not detected", "No phone, email link or address was detected in the scanned public pages. Details may appear on unscanned pages or in rendered content.", "low", 0.55, "possible_recommendation"),
+    "no_enquiry_workflow": _d("conversion", "Enquiry workflow not detected", "No enquiry form, booking widget or messaging link was detected in the scanned pages. A workflow may exist on unscanned or rendered pages.", "low", 0.55, "possible_recommendation"),
+    "contact_page_without_form": _d("conversion", "Contact form not detected on contact page", "A contact page was scanned but no form was detected in its public HTML; another contact method or rendered form may exist.", "low", 0.55, "possible_recommendation"),
+    "no_visible_cta": _d("conversion", "Call to action not detected on homepage", "No action-oriented button or link was detected in the scanned homepage HTML.", "low", 0.5, "possible_recommendation"),
     "weak_cta_wording": _d("conversion", "Generic call-to-action wording", "CTAs use generic wording such as 'Click here', 'Submit' or 'Read more'.", "low", 0.7, "possible_recommendation"),
     "no_booking_detected": _d("conversion", "No online booking detected for an appointment-style business", "The content suggests appointments/viewings/consultations, but no online booking tool was detected.", "low", 0.45, "possible_recommendation", scope="site"),
     "no_cta_in_header": _d("conversion", "No CTA in the page header", "No action-oriented link is present in the header/navigation area.", "low", 0.6, "possible_recommendation", scope="site"),
@@ -142,10 +142,20 @@ class Signal:
     scope: str = "page"
 
     def to_dict(self) -> dict:
+        fact_status = "observed_fact" if self.finding_type == "confirmed_issue" else (
+            "inferred_possibility" if self.finding_type == "possible_recommendation" else "observed_fact"
+        )
+        evidence_urls = self.evidence.get("urls") or ([self.evidence.get("url")] if self.evidence.get("url") else [])
         return {
             "signal_id": self.signal_id, "category": self.category, "signal_type": self.signal_type,
+            # Stable IDs are independent of report ordering and remain comparable across scans.
+            "finding_id": self.signal_type, "rule_id": self.signal_type, "rule_version": "1",
             "title": self.title, "description": self.description, "evidence": self.evidence,
             "severity": self.severity, "confidence": self.confidence, "affected_pages": self.affected_pages,
+            "affected_page_urls": evidence_urls, "status": self.finding_type, "claim_type": fact_status,
+            "detection_method": self.evidence.get("detection_method", "public_html_and_http"),
+            "observation_timestamp": self.detected_at, "limitations": self.evidence.get("limitations", []),
+            "recommendations": self.evidence.get("recommendations", []),
             "detected_at": self.detected_at, "finding_type": self.finding_type, "scope": self.scope,
         }
 
