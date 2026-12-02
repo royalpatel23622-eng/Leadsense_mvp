@@ -1,5 +1,7 @@
 from fastapi.testclient import TestClient
 
+from app.ai.groq import current_owner_id
+from app.ai.service import AIResult
 from app.database.models import Scan, Website
 from app.database.session import session_scope
 from app.main import create_app
@@ -46,6 +48,35 @@ def test_public_service_rejects_malformed_or_missing_owner_identity(make_setting
     with TestClient(app) as client:
         assert client.get("/api/scans", headers={"Authorization": f"Bearer {TOKEN}", "X-LeadSense-User-Id": "a" * 36}).status_code == 404
         assert client.get("/api/scans", headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 404
+
+
+def test_manual_ai_rerun_uses_scan_owner_for_shared_quota(monkeypatch, make_settings):
+    seen_owners = []
+
+    async def fake_analysis(_settings, _report, _provider):
+        seen_owners.append(current_owner_id.get())
+        return AIResult(status="ok", provider="groq", model="test", analysis={"opportunity_insights": []})
+
+    async def fake_features(_settings, _report, _provider):
+        seen_owners.append(current_owner_id.get())
+        return {"status": "ok", "provider": "groq", "model": "test", "ideas": [], "warnings": [], "error": None, "duration_ms": 0}
+
+    monkeypatch.setattr("app.services.scan_service.run_ai_analysis", fake_analysis)
+    monkeypatch.setattr("app.services.scan_service.run_ai_features", fake_features)
+    app = create_app(make_settings(internal_token=TOKEN))
+    scan_id = "11111111-1111-4111-8111-111111111112"
+    with TestClient(app) as client:
+        with session_scope() as db:
+            site = Website(domain="ai-owner.example", base_url="https://ai-owner.example")
+            db.add(site)
+            db.flush()
+            db.add(Scan(id=scan_id, website_id=site.id, owner_id=OWNER_A, url=site.base_url,
+                        status="completed", report={"opportunities": [], "limitations": [], "feature_suggestions": {"rule_based": [], "ai": None}}))
+        response = client.post(f"/api/scans/{scan_id}/ai", headers=headers(OWNER_A))
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    assert seen_owners == [OWNER_A, OWNER_A]
 
 
 async def test_per_user_daily_scan_quota_preserves_idempotent_retries(make_settings, servers):

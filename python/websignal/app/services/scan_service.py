@@ -250,9 +250,14 @@ class ScanService:
             scan = db.get(Scan, scan_id)
             if scan is None or not scan.report:
                 raise LookupError("Scan or report not found")
+            owner_id = scan.owner_id
             report = dict(scan.report)
-        ai = await run_ai_analysis(self.s, report, self.ai_provider)
-        feats = await run_ai_features(self.s, report, self.ai_provider)
+        owner_context = current_owner_id.set(owner_id)
+        try:
+            ai = await run_ai_analysis(self.s, report, self.ai_provider)
+            feats = await run_ai_features(self.s, report, self.ai_provider)
+        finally:
+            current_owner_id.reset(owner_context)
         report["ai_analysis"] = {"status": ai.status, "error": ai.error, "provider": ai.provider, "model": ai.model,
                                  "analysis": ai.analysis, "warnings": ai.warnings, "duration_ms": ai.duration_ms}
         fs = dict(report.get("feature_suggestions") or {"rule_based": [], "ai": None})
