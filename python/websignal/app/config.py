@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import json
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -39,6 +40,17 @@ def _f(name: str, default: float) -> float:
         return default
 
 
+def _json_object(name: str) -> dict:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 @dataclass
 class Settings:
     # AI
@@ -68,6 +80,12 @@ class Settings:
     use_browser: bool = False
     enable_lighthouse: bool = False
     browser_timeout_seconds: float = 25.0
+    pagespeed_api_key: str = ""
+    pagespeed_timeout_seconds: float = 25.0
+    crux_enabled: bool = False
+    crux_api_key: str = ""
+    crux_timeout_seconds: float = 12.0
+    service_profiles: dict = field(default_factory=dict)
     # Security
     allow_private_networks: bool = False
     screenshots_dir: str = str(ROOT / "data" / "screenshots")
@@ -107,6 +125,12 @@ def load_settings() -> Settings:
         user_agent=os.environ.get("USER_AGENT", d.user_agent),
         use_browser=_b("USE_BROWSER", d.use_browser),
         enable_lighthouse=_b("ENABLE_LIGHTHOUSE", d.enable_lighthouse),
+        pagespeed_api_key=os.environ.get("PAGESPEED_API_KEY", ""),
+        pagespeed_timeout_seconds=max(1.0, min(_f("PAGESPEED_TIMEOUT_SECONDS", d.pagespeed_timeout_seconds), 30.0)),
+        crux_enabled=_b("CRUX_ENABLED", d.crux_enabled),
+        crux_api_key=os.environ.get("CRUX_API_KEY", ""),
+        crux_timeout_seconds=max(1.0, min(_f("CRUX_TIMEOUT_SECONDS", d.crux_timeout_seconds), 20.0)),
+        service_profiles=_json_object("WEBSIGNAL_SERVICE_PROFILES"),
         allow_private_networks=_b("ALLOW_PRIVATE_NETWORKS", d.allow_private_networks),
         max_concurrent_scans=max(1, _i("MAX_CONCURRENT_SCANS", d.max_concurrent_scans)),
         max_scans_per_user_per_day=max(1, min(_i("MAX_SCANS_PER_USER_PER_DAY", d.max_scans_per_user_per_day), 1000)),

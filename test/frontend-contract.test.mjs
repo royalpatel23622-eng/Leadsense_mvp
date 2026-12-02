@@ -48,3 +48,10 @@ test('AI remains same-origin and the browser no longer connects to local Ollama'
   assert.match(discovery, /aiStatus === 'ready'/);
   assert.match(discovery, /Review each filter before searching/);
 });
+
+test('business prospect pages expose a bounded CSV import control', () => {
+  assert.match(intelligence, /Import businesses from CSV/);
+  assert.match(intelligence, /accept="\.csv,text\/csv"/);
+  assert.match(intelligence, /\/api\/prospects\/import-csv/);
+  assert.match(intelligence, /file\.size>1_000_000/);
+});

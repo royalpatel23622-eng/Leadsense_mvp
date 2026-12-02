@@ -15,9 +15,11 @@ git diff --check
 
 `npm test` uses Node's test runner and mocks Supabase and YouTube responses. It does not spend live YouTube quota or change a Supabase database. Browser tests launch the local app and verify selected desktop/mobile flows; they do not cover every interaction at every viewport.
 
+The WebSignal synthetic regression matrix and its measured confusion counts are documented in [websignal-regression-report.md](websignal-regression-report.md). The synthetic matrix is intentionally not presented as real-world accuracy evidence.
+
 ## CI
 
-`.github/workflows/ci.yml` runs on pushes to `main` and pull requests targeting `main`. It installs locked dependencies, Chromium, syntax checks, integration/unit tests, Playwright tests, and a patch whitespace check. The normal CI job needs no service credentials because external APIs are mocked.
+`.github/workflows/ci.yml` runs on pushes to `main` and pull requests targeting `main`. It installs locked Node and Python dependencies, Chromium, syntax checks, Node integration/unit tests, Python WebSignal tests, Playwright tests, and a patch whitespace check. The normal CI job needs no service credentials because external APIs are mocked.
 
 ## Live staging verification checklist
 

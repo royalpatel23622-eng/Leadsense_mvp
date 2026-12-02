@@ -1,34 +1,42 @@
-# LeadSense 2.0 repository audit
+# LeadSense engineering audit
 
-## Repository inspected
+## Repository and architecture
 
-This is the single Node.js repository. Its public entry point is `server.mjs`; the existing UI lives in `outputs/`; YouTube discovery and website scanning use the official YouTube Data API and `lib/website-intelligence.mjs`. Database definitions are in `schema.sql` and versioned SQL files in `migrations/`. Automated coverage is in `test/` and `e2e/`.
+This repository contains the Node.js application (`server.mjs`, `lib/`, and `outputs/`), Supabase schema and migrations (`schema.sql`, `migrations/`), and the Python WebSignal service (`python/websignal/`). Render defines the Node and Python web services in `render.yaml`. The Python service owns WebSignal crawling, deterministic analysis, report generation, report history, and its leased worker. Node owns sign-in, workspace ownership checks, CRM, YouTube API access, and the browser-facing API.
 
-The inspected tree contains **no Python WebSignal package, Python AI provider, Pydantic schemas, Playwright scan worker, screenshot capture pipeline, durable job queue, private report store, or source-code scanner**. Playwright is present only as a development dependency for browser tests. The separate WebSignal implementation described in the request cannot be reused from this checkout; the Node scanner is the only available scanning engine. This audit does not silently substitute a second scanner or claim absent features work.
+The Website Intelligence page, compatibility routes, and CRM website scans use Node's authenticated proxy to queue, poll, and read owner-scoped reports from Python. CRM scans first verify the prospect belongs to the signed-in account. The old Node scanner module remains as unreferenced legacy code and compatibility tests, but no active website-analysis route uses its findings.
 
-## Work implemented in this branch
+## Existing protections and limits
 
-- Added a Groq-compatible structured JSON provider with a server-only key, configurable model, bounded timeout/retries, Retry-After support, safe errors, and token usage extraction.
-- Added evidence validation for website scan interpretation: the model can refer only to scan finding/opportunity IDs; unsupported business-intent claims and unobserved measurements cause the generated interpretation to be discarded.
-- Connected YouTube natural-language interpretation to Groq for signed-in users. The result remains a draft for review; the deterministic parser remains the fallback and search execution stays a separate user action.
-- Replaced the browser-to-local-Ollama integration with same-origin server requests. WebSignal analysis re-runs a bounded scan on the server and sends compact finding summaries rather than raw HTML.
-- Added shared daily global, per-feature, and per-user counters plus token/latency totals. Usage data stores no prompts or model outputs and prunes daily rows after 90 days. The migration has not been applied to any Supabase project.
-- Added Render environment entries for the server-only Groq key and bounded configuration.
-- Added mocked provider, grounding, and HTTP route integration tests.
+- Node requires an authenticated LeadSense session for workspace, YouTube, and WebSignal operations. Prospect operations include an owner filter. Node passes the verified user ID to Python server-to-server; the browser cannot choose it.
+- WebSignal requests require the shared bearer token. Its scan records and reports are scoped by that forwarded owner ID.
+- Python validates target URLs and resolved addresses, blocks private destinations, checks redirects, limits scan size, and runs browser inspection only when its isolated browser configuration allows it.
+- YouTube result fields are mapped consistently, hidden counts remain unavailable, filters use the original public fields, and quota accounting is bounded by persistent app/user limits. YouTube search and metadata request counts are not the same as Google's quota-unit estimate.
+- Groq is optional and server-side. Website analysis uses the report findings as grounded input; the model does not change deterministic scanner results.
 
-## Current WebSignal capabilities and boundaries
+## Changes in this work
 
-The existing Node scanner is a bounded public-HTML scanner with source-linked metadata, mobile, accessibility, enquiry-path, response-header, technology-marker, and HTML response observations. It supports quick and wider scans (up to 5 or 10 pages), filters unsafe addresses and redirects, and labels potential service matches from observed evidence. AI is an optional explanation layer and cannot change the deterministic scan or score.
+- Centralized YouTube API calls through `lib/youtube.mjs` and channel normalization through `mapChannel()`.
+- Added selectable channel, recent-video, and hybrid discovery. Recent-video search uses a bounded 30- or 60-day window, deduplicates channel IDs, carries the selected filters and exact time window through pagination, and reports partial outcomes.
+- Added bounded manual channel import for IDs, supported channel URLs, handles, and legacy usernames. Results are deduplicated and report invalid, unavailable, duplicate, and quota-limited inputs separately.
+- Added optional, bounded latest-public-upload enrichment for up to a configurable number of exact matches per result page. The response includes the latest playlist item fields and retrieval timestamp; unavailable upload data is not described as inactivity. These fields are transient search data and are not copied into saved creator records.
+- Added optional PageSpeed Insights mobile and desktop Lighthouse lab results for the main website page. The API key stays in Python service configuration, requests have a timeout and one-hour in-process cache, and provider failures do not fail the WebSignal scan. Field measurements are explicitly left unavailable rather than inferred.
+- Expanded country parsing with an explicit ISO 3166-1 alpha-2 list, full English display names, and common aliases. Arbitrary two-letter words are not treated as country codes.
+- Routed saved CRM website scans to the same authenticated Python WebSignal queue as the standalone Website Intelligence page. The CRM report uses the shared scan/report mapper.
+- Added mocked tests for YouTube pagination, recent-video discovery, channel imports, API method accounting, and the shared channel mapper.
 
-It does not execute website JavaScript, capture desktop/mobile screenshots, measure browser runtime/API traffic, run OWASP ZAP, capture TLS/cookie/DNS-security evidence comprehensively, export PDF/JSON reports, compare saved scans, or run in a durable worker. Reports are transient. The requested 5/10/20/30 crawl modes, discovered/skipped coverage and cancellation are not implemented. The existing scan route must not be described as a full-site audit.
+## Known gaps
 
-Source Code Intelligence, infrastructure integrations, durable job recovery, private screenshot storage, exports, and report history are not present. Implementing those safely requires a separate approved design and isolated worker/storage components; no infrastructure or new public attack surface was added in this milestone.
+- WebSignal's `lib/website-intelligence.mjs` remains unreferenced legacy code. Route tests verify active compatibility paths enqueue Python scans. Removal of this dead module is a later cleanup.
+- Latest-upload date filters are applied to public upload metadata when available; optional enrichment is capped. No upload-quality or activity score is derived.
+- Groq query expansion, configurable raw-field filtering/sorting, and an authenticated pre-search quota estimate are implemented and covered with mocks. YouTube response caching remains disabled; no cache or retention exception was introduced.
+- PageSpeed Insights mobile/desktop lab results and optional CrUX phone/desktop field results are separate. CrUX remains disabled by default; no live key-backed CrUX request was verified.
+- A 32-case synthetic offline matrix measures five core HTML checks with confusion counts. It is not a representative cross-platform 30–50 real-site corpus and does not measure all analyzers, severity accuracy, evidence correctness, or field accuracy. Broader CMS/SPA/consent/redirect fixtures remain a gap.
+- CSV prospect import and bounded service-profile overrides are implemented. Public contact discovery remains intentionally unimplemented; correction/deletion controls and the requested legal review are absent. Browser screenshots remain disabled in production. Report/PDF support exists, but screenshot files are local and ephemeral on Render.
+- CI, pull-request, production database, and live Render checks are not established by local tests. No production migration is needed for these code changes; deployment still requires a post-merge Render deploy and live health/API checks.
 
-## Security and rollout notes
+## Rollout and data handling
 
-- Groq calls run on the Node server and require authenticated users. No Groq key is embedded in browser assets.
-- Search interpretation only returns draft filters. No AI-created channels, contacts, retention estimates, creator scores, or purchase-intent estimates are introduced.
-- WebSignal sends compact scan summaries to Groq only when the user asks. Raw page HTML is not sent.
-- `migrations/008_ai_usage_limits.sql` must be applied to the intended staging database before enabling Groq in production. `schema.sql` includes the same AI usage objects for new databases.
-- No live migration, Git push, or production deployment was performed.
-- Browser end-to-end tests could not run because this environment has no installed Playwright Chromium binary. Unit/API tests ran with mocked external services.
+No credentials belong in source code. Configure YouTube, Supabase, Groq, and WebSignal values in the appropriate server-side Render environment or environment group. Apply only reviewed, versioned Supabase migrations and verify the migration state in the intended project before enabling a feature that depends on it.
+
+The user must apply YouTube API data retention and deletion according to the current YouTube Developer Policies. Do not store videos, audio, or thumbnails. User notes and independently gathered records must remain separate from API-derived channel fields. This work did not push, deploy, or alter production data.

@@ -40,6 +40,32 @@ def report_to_pdf(report: dict) -> bytes:
     s.append(t)
     s.append(p("Technical health", h2))
     s.append(p(", ".join(f"{k}: {v['score']}" for k, v in report["technical_health"]["categories"].items())))
+    severity_counts = {level: 0 for level in ("critical", "high", "medium", "low")}
+    for finding in report.get("signals", []):
+        if finding.get("finding_type") != "observation" and finding.get("severity") in severity_counts:
+            severity_counts[finding["severity"]] += 1
+    s.append(p("Finding severity summary", h2))
+    s.append(p(" · ".join(f"{level.title()}: {count}" for level, count in severity_counts.items())))
+    crux = report.get("crux_field_data") or {}
+    if crux:
+        s.append(p("Real-user field data (Chrome UX Report)", h2))
+        s.append(p("Separate from Lighthouse lab data. Values and collection windows are reported by Google; missing records are not replaced with lab values.", small))
+        for device in ("phone", "desktop"):
+            result = crux.get(device) or {}
+            s.append(p(f"{device.title()}: {result.get('status', 'unavailable')}"))
+            for metric, values in (result.get("metrics") or {}).items():
+                p75 = (values.get("percentiles") or {}).get("p75")
+                if p75 is not None:
+                    s.append(p(f"{metric.replace('_', ' ')} p75: {p75}", small))
+            if result.get("message"):
+                s.append(p(result["message"], small))
+    pagespeed = report.get("pagespeed_insights") or {}
+    if pagespeed:
+        s.append(p("Lighthouse lab results", h2))
+        for device in ("mobile", "desktop"):
+            result = pagespeed.get(device) or {}
+            scores = result.get("scores") or {}
+            s.append(p(f"{device.title()}: {result.get('status', 'unavailable')} · " + ", ".join(f"{name.title()} {score}/100" for name, score in scores.items())))
     s.append(p("Findings", h2))
     for cat, groups in report["findings"].items():
         items = groups["confirmed_issues"] + groups["possible_recommendations"]

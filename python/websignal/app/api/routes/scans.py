@@ -150,21 +150,26 @@ def compare_with_previous(scan_id: str, request: Request, db: Session = Depends(
     scan = _scan_or_404(db, scan_id, request.state.owner_id)
     prev = db.scalar(select(Scan).where(Scan.website_id == scan.website_id, Scan.owner_id == request.state.owner_id, Scan.status == "completed", Scan.created_at < scan.created_at)
                      .order_by(Scan.created_at.desc()).limit(1))
-    if prev is None or scan.status != "completed":
+    if prev is None:
         return {"previous": None}
+    if scan.status != "completed" or scan.pages_scanned < 1 or scan.report is None:
+        return {"previous": {"id": prev.id, "created_at": prev.created_at.isoformat()}, "comparison_status": "unavailable", "message": "A completed scan with at least one inspected page is required; unavailable scans never resolve older findings."}
     def load(sid):
         rows = db.scalars(select(Signal).where(Signal.scan_id == sid, Signal.finding_type != "observation")).all()
+        # signal_type is the stable rule identifier (SIG-### is only a display ID).
         return {r.signal_type: r for r in rows}
     cur, old = load(scan.id), load(prev.id)
     rank = {"low": 0, "medium": 1, "high": 2, "critical": 3}
     item = lambda r: {"signal_type": r.signal_type, "title": r.title, "severity": r.severity, "category": r.category, "affected_pages": r.affected_pages}
     return {
+        "comparison_status": "available",
         "previous": {"id": prev.id, "created_at": prev.created_at.isoformat(), "overall_score": prev.overall_score, "health_score": prev.health_score, "pages_scanned": prev.pages_scanned},
         "new": [item(r) for t, r in cur.items() if t not in old],
         "resolved": [item(r) for t, r in old.items() if t not in cur],
         "worse": [{**item(r), "was": old[t].severity} for t, r in cur.items() if t in old and rank[r.severity] > rank[old[t].severity]],
         "better": [{**item(r), "was": old[t].severity} for t, r in cur.items() if t in old and rank[r.severity] < rank[old[t].severity]],
         "unchanged": sum(1 for t, r in cur.items() if t in old and r.severity == old[t].severity),
+        "changed_evidence": [item(r) for t, r in cur.items() if t in old and r.evidence != old[t].evidence],
         "score_change": None if scan.overall_score is None or prev.overall_score is None else round(scan.overall_score - prev.overall_score, 1),
         "health_change": None if scan.health_score is None or prev.health_score is None else scan.health_score - prev.health_score,
     }

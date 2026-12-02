@@ -50,6 +50,8 @@ services:
         value: 40
       - key: YOUTUBE_DAILY_OTHER_UNITS_LIMIT
         value: 9000
+      - key: YOUTUBE_LATEST_UPLOAD_ENRICHMENT_LIMIT
+        value: 5
       - key: API_RATE_LIMIT_PER_MINUTE
         value: 60
       - key: API_AUTH_LOGIN_RATE_LIMIT
@@ -109,3 +111,7 @@ services:
         value: false
       - key: MAX_SCANS_PER_USER_PER_DAY
         value: 20
+      - key: CRUX_ENABLED
+        value: false
+      - key: WEBSIGNAL_SERVICE_PROFILES
+        value: '{}'
