@@ -3,11 +3,24 @@ import assert from 'node:assert/strict';
 import { createAppServer } from '../server.mjs';
 
 async function withServer(services, run) {
+  // Render runs `npm test` with NODE_ENV=production. Keep these local route
+  // tests isolated from production-only Supabase rate-limit RPCs and use their
+  // ephemeral origin for same-origin checks instead of calling live services.
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousAppUrl = process.env.APP_URL;
+  process.env.NODE_ENV = 'test';
   const server = createAppServer(services);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
+  delete process.env.APP_URL;
   try { await run(origin); }
-  finally { await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+  finally {
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    if (previousAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = previousAppUrl;
+  }
 }
 
 test('public marketing routes render unique SEO metadata and structured data', async () => {
