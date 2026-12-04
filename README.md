@@ -2,7 +2,7 @@
 
 LeadSense is a Node.js app for public YouTube channel discovery and a separate business CRM. This version adds Supabase account sign-in, per-user workspace data, a protected administrator API, search history, and an administrator screen. Apply the account migration before deploying this version; the original database schema does not include the new account tables.
 
-The backend is a dependency-free Node.js web server. It serves the existing frontend, calls YouTube from the server, and stores independent CRM records in Supabase Postgres. This keeps the YouTube key out of the browser and avoids a build step.
+The backend is a dependency-free Node.js web server. It serves public product pages at `/`, the authenticated workspace at `/app`, calls YouTube from the server, and stores independent CRM records in Supabase Postgres. This keeps the YouTube key out of the browser and avoids a build step. Public SEO routes and launch setup are documented in `docs/SEO_IMPLEMENTATION.md`.
 
 ## What works
 

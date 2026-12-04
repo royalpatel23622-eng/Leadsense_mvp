@@ -19,7 +19,7 @@ test('same-origin CSP assets load and the login view fits common phone, tablet, 
   });
   const cspErrors = [];
   page.on('console', message => { if (message.type() === 'error' && /content security policy|refused to/i.test(message.text())) cspErrors.push(message.text()); });
-  const response = await page.goto(baseUrl);
+  const response = await page.goto(`${baseUrl}/app`);
   const policy = response.headers()['content-security-policy'];
   expect(policy).toContain("script-src 'self'");
   expect(policy).not.toContain("script-src 'self' 'unsafe-inline'");
@@ -43,7 +43,7 @@ test('discovery explains how to fix a missing Supabase quota function', async ({
     if (path === '/api/youtube/search') return route.fulfill({ status: 503, json: { error: { code: 'QUOTA_MIGRATION_REQUIRED', message: 'Supabase is missing the YouTube quota function. Apply migrations/003_youtube_quota_accounting.sql in the Supabase SQL Editor, then retry the search.' } } });
     return route.fulfill({ json: [] });
   });
-  await page.goto(baseUrl);
+  await page.goto(`${baseUrl}/app`);
   await page.locator('[data-view="discover"]').first().click();
   await page.locator('#creatorQuery').fill('design creators');
   await page.locator('#searchBtn').click();
@@ -78,7 +78,7 @@ test('discovery form submits exact filters, separates related candidates, and pr
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', message => { if (message.type() === 'error' && /content security policy|refused to/i.test(message.text())) errors.push(message.text()); });
-  await page.goto(baseUrl);
+  await page.goto(`${baseUrl}/app`);
   expect(await page.locator('body').evaluate(element => getComputedStyle(element).backgroundColor)).toBe('rgb(246, 245, 241)');
   await expect(page.locator('script[src="/product-experience.js"]')).toHaveJSProperty('isConnected', true);
   await page.locator('[data-view="discover"]').first().click();
@@ -126,7 +126,7 @@ test('CRM scans a saved public website and shows source-backed technical checks'
   });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto(baseUrl);
+  await page.goto(`${baseUrl}/app`);
   await page.locator('[data-view="crm"]').click();
   await page.locator('[data-prospect="Brightline Studio"]').click();
   await page.locator('[data-scan-website]').click();
@@ -163,7 +163,7 @@ test('Website Intelligence is a separate LeadSense tool using source-linked scan
   });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto(baseUrl);
+  await page.goto(`${baseUrl}/app`);
   await page.locator('[data-view="website-intelligence"]').click();
   await expect(page.locator('h1')).toContainText('Find website');
   await page.locator('#websiteIntelligenceUrl').fill('https://studio.example/');
@@ -192,7 +192,7 @@ test('mobile login gate works under CSP and uses the animated single-column layo
   });
   const cspErrors = [];
   page.on('console', message => { if (message.type() === 'error' && /content security policy|refused to/i.test(message.text())) cspErrors.push(message.text()); });
-  await page.goto(baseUrl);
+  await page.goto(`${baseUrl}/app`);
   await expect(page.locator('#authGate')).toBeVisible();
   expect(await page.locator('.auth-art-ring').evaluate(element => getComputedStyle(element).animationName)).toBe('auth-spin');
   expect(await page.locator('.auth-layout').evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length)).toBe(1);

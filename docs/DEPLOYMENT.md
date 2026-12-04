@@ -31,6 +31,15 @@ LeadSense is a Node.js web service with a static HTML/JavaScript frontend. Rende
 | `APP_URL` | Public HTTPS origin used for write-origin checks and HSTS configuration |
 | `PORT` | Supplied by Render; local default is 3000 |
 
+The public marketing website is served at `/`; the signed-in workspace remains at `/app`. Before accepting public contact messages, apply `migrations/009_public_contact_enquiries.sql` to the intended Supabase project (prefer a backed-up staging project first). Administrators can review and delete messages in **Admin → Enquiries**. Do not apply migrations to production without reviewing the target project and taking a backup.
+
+Optional public launch settings:
+
+| Variable | Purpose |
+|---|---|
+| `GA_MEASUREMENT_ID` | Optional Google Analytics 4 `G-...` identifier; the tag loads only after visitor consent |
+| `SEARCH_CONSOLE_VERIFICATION_TOKEN` | Optional meta-tag verification token for a Search Console URL-prefix property; DNS TXT verification is configured at the domain provider instead |
+
 ### Required for live YouTube discovery
 
 | Variable | Purpose |

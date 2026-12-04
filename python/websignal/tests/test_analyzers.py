@@ -170,6 +170,12 @@ def test_absent_tech_is_possible_recommendation_with_caveat_in_description():
     assert "may run via a tag manager or server-side" in s["no_analytics_detected"].description
 
 
+def test_consent_gated_optional_analytics_is_not_reported_as_missing():
+    html = '<html><head><meta name="leadsense-analytics" content="consent-gated"><title>LeadSense</title></head><body></body></html>'
+    s = types_for(ctx_with(page(html)))
+    assert "no_analytics_detected" not in s
+
+
 def test_browser_derived_signals():
     from app.crawler.browser import BrowserResult
     c = ctx_with(page("<title>T</title>"))

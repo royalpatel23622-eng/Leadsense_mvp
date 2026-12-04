@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
@@ -83,11 +83,12 @@ const securityHeaders = {
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://yt3.ggpht.com https://yt3.googleusercontent.com https://lh3.googleusercontent.com https://developers.google.com; connect-src 'self' http://127.0.0.1:11434 http://localhost:11434; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+  'Content-Security-Policy': "default-src 'self'; script-src 'self' https://www.googletagmanager.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://yt3.ggpht.com https://yt3.googleusercontent.com https://lh3.googleusercontent.com https://developers.google.com https://www.google-analytics.com; connect-src 'self' http://127.0.0.1:11434 http://localhost:11434 https://www.google-analytics.com https://region1.google-analytics.com https://www.googletagmanager.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
 
-export function securityHeadersFor(req) {
+export function securityHeadersFor(req, nonce) {
   const headers = { ...securityHeaders };
+  if (nonce) headers['Content-Security-Policy'] = headers['Content-Security-Policy'].replace("script-src 'self' https://www.googletagmanager.com", `script-src 'self' 'nonce-${nonce}' https://www.googletagmanager.com`);
   let configuredHttps = false;
   try { configuredHttps = new URL(process.env.APP_URL || '').protocol === 'https:'; } catch {}
   const forwardedProto = Boolean(process.env.TRUSTED_CLIENT_IP_HEADER) && String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
@@ -121,6 +122,7 @@ export function getClientIp(req) {
 }
 
 function rateLimitPolicy(pathname, method) {
+  if (pathname === '/api/contact' && method === 'POST') return { bucket: 'public-contact', limit: 3 };
   if (pathname === '/api/auth/login') return { bucket: 'auth-login', limit: AUTH_LOGIN_RATE_LIMIT };
   if (pathname === '/api/auth/signup') return { bucket: 'auth-signup', limit: AUTH_SIGNUP_RATE_LIMIT };
   if (pathname === '/api/youtube/search') return { bucket: 'youtube-search', limit: YOUTUBE_SEARCH_RATE_LIMIT };
@@ -1181,6 +1183,27 @@ async function handleApi(req, res, url, services = {}) {
     return safeError(res, 400, 'INVALID_ACTION', 'Choose a valid AI usage action.');
   }
 
+  if (pathname === '/api/public-config' && method === 'GET') {
+    const measurementId = /^G-[A-Z0-9]{6,20}$/.test(process.env.GA_MEASUREMENT_ID || '') ? process.env.GA_MEASUREMENT_ID : null;
+    return send(res, 200, { analytics: { measurementId } });
+  }
+
+  if (pathname === '/api/contact' && method === 'POST') {
+    const body = await readJson(req, 8_000);
+    // Quietly accept bot submissions caught by the honeypot without saving or mailing them.
+    if (typeof body.website === 'string' && body.website.trim()) return send(res, 202, { accepted: true });
+    const name = requireText(body.name, 'Name', 120);
+    const email = requireText(body.email, 'Email', 254).toLowerCase();
+    const subject = requireText(body.subject, 'Subject', 180);
+    const message = requireText(body.message, 'Message', 4_000);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw Object.assign(new Error('Enter a valid email address.'), { status: 400, code: 'INVALID_EMAIL' });
+    if (message.length < 20) throw Object.assign(new Error('Please add a little more detail (at least 20 characters).'), { status: 400, code: 'MESSAGE_TOO_SHORT' });
+    if (!databaseConfigured() && !services.saveContactEnquiry) return safeError(res, 503, 'CONTACT_NOT_CONFIGURED', 'The contact form is temporarily unavailable. Please try again later.');
+    const saveEnquiry = services.saveContactEnquiry || (row => dbRequest('contact_enquiries', { method: 'POST', body: row, prefer: 'return=minimal' }));
+    await saveEnquiry({ name, email, subject, message });
+    return send(res, 202, { accepted: true });
+  }
+
   if (pathname === '/api/websignal/scans' && ['GET','POST'].includes(method)) {
     const user = await currentUser(req, res);
     if (!user) return safeError(res, 401, 'AUTH_REQUIRED', 'Sign in to use Website Intelligence.');
@@ -1403,6 +1426,15 @@ async function handleApi(req, res, url, services = {}) {
     }
     if (pathname === '/api/admin/errors' && method === 'GET') {
       return send(res, 200, await dbRequest('api_error_logs', { query: new URLSearchParams({ select: 'id,code,message,path,status,created_at', order: 'created_at.desc', limit: '200' }).toString() }));
+    }
+    if (pathname === '/api/admin/enquiries' && method === 'GET') {
+      return send(res, 200, await dbRequest('contact_enquiries', { query: new URLSearchParams({ select: 'id,name,email,subject,message,created_at', order: 'created_at.desc', limit: '100' }).toString() }));
+    }
+    const enquiryMatch = pathname.match(/^\/api\/admin\/enquiries\/([0-9a-f-]{36})$/i);
+    if (enquiryMatch && method === 'DELETE') {
+      await dbRequest('contact_enquiries', { method: 'DELETE', query: new URLSearchParams({ id: `eq.${enquiryMatch[1]}` }).toString() });
+      await adminAudit(admin.id, 'contact-enquiry.deleted', enquiryMatch[1]);
+      return send(res, 200, { deleted: true });
     }
     if (pathname === '/api/admin/config' && method === 'GET') {
       return send(res, 200, {
@@ -1713,6 +1745,46 @@ async function handleApi(req, res, url, services = {}) {
   return safeError(res, 404, 'NOT_FOUND', 'This API route does not exist.');
 }
 
+const PUBLIC_PAGES = new Map([
+  ['/', 'home.html'], ['/features', 'features.html'], ['/youtube-discovery', 'youtube-discovery.html'],
+  ['/website-intelligence', 'website-intelligence.html'], ['/about', 'about.html'], ['/contact', 'contact.html'],
+  ['/faq', 'faq.html'], ['/privacy.html', 'privacy.html'], ['/data-use.html', 'data-use.html'], ['/terms.html', 'terms.html'],
+]);
+const PUBLIC_SITEMAP_PATHS = [...PUBLIC_PAGES.keys()];
+const PUBLIC_BRAND_ASSETS = new Set(['leadsense-logo.png', 'leadsense-lockup.png', 'social-preview.png', 'favicon-32.png', 'favicon-180.png', 'favicon-192.png', 'favicon-512.png', 'site.webmanifest']);
+
+function publicOrigin() {
+  try {
+    const configured = new URL(process.env.APP_URL || '');
+    const productionHttps = process.env.NODE_ENV !== 'production' || configured.protocol === 'https:';
+    if (productionHttps && ['http:', 'https:'].includes(configured.protocol) && configured.hostname && !configured.username && !configured.password) return configured.origin;
+  } catch {}
+  return 'https://leadsense-mvp.onrender.com';
+}
+
+function structuredDataFor(pathname, origin) {
+  const canonical = `${origin}${pathname === '/' ? '/' : pathname}`;
+  const data = [
+    { '@context': 'https://schema.org', '@type': 'Organization', name: 'LeadSense', url: origin },
+    { '@context': 'https://schema.org', '@type': 'WebSite', name: 'LeadSense', url: origin, description: 'Find creator opportunities and review public business websites.' },
+    { '@context': 'https://schema.org', '@type': 'SoftwareApplication', name: 'LeadSense', applicationCategory: 'BusinessApplication', operatingSystem: 'Web', url: origin, description: 'A workspace for YouTube creator discovery, public website reviews, and lead follow-up.' },
+    { '@context': 'https://schema.org', '@type': 'BreadcrumbList', itemListElement: [{ '@type': 'ListItem', position: 1, name: 'Home', item: origin }, ...(pathname === '/' ? [] : [{ '@type': 'ListItem', position: 2, name: pathname.slice(1).replace(/[-.]/g, ' ').replace(/\b\w/g, ch => ch.toUpperCase()), item: canonical }])] },
+  ];
+  if (pathname === '/faq') {
+    data.push({ '@context': 'https://schema.org', '@type': 'FAQPage', mainEntity: [
+      { '@type': 'Question', name: 'What is LeadSense?', acceptedAnswer: { '@type': 'Answer', text: 'LeadSense combines public creator discovery, public website reviews, and a workspace for organizing prospects and follow-ups.' } },
+      { '@type': 'Question', name: 'Does LeadSense show private creator analytics?', acceptedAnswer: { '@type': 'Answer', text: 'No. Public creator search cannot show private audience retention or private channel analytics.' } },
+      { '@type': 'Question', name: 'Can Website Intelligence access private pages?', acceptedAnswer: { '@type': 'Answer', text: 'No. Website Intelligence reviews public pages at the address you submit and cannot sign in to private areas.' } },
+      { '@type': 'Question', name: 'Does LeadSense guarantee search results or business outcomes?', acceptedAnswer: { '@type': 'Answer', text: 'No. Public information may be incomplete or out of date. Review original sources and make your own decisions.' } },
+    ] });
+  }
+  return data.map(item => `<script type="application/ld+json" nonce="{{CSP_NONCE}}">${JSON.stringify(item).replace(/</g, '\\u003c')}</script>`).join('');
+}
+
+function sitemapXml(origin) {
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${PUBLIC_SITEMAP_PATHS.map(route => `<url><loc>${origin}${route === '/' ? '/' : route}</loc></url>`).join('')}</urlset>`;
+}
+
 async function handle(req, res, services = {}) {
   res.securityHeaders = securityHeadersFor(req);
   const host = req.headers.host || 'localhost';
@@ -1722,16 +1794,57 @@ async function handle(req, res, services = {}) {
   try {
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url, services);
     if (req.method !== 'GET' && req.method !== 'HEAD') return safeError(res, 405, 'METHOD_NOT_ALLOWED', 'This page only accepts GET requests.');
-    const requested = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname.slice(1));
-    if (requested.includes('..') || requested.includes('\\') || requested.includes('/')) return safeError(res, 404, 'NOT_FOUND', 'This file was not found.');
+    const origin = publicOrigin();
+    if (url.pathname === '/robots.txt') {
+      const text = `User-agent: *\nAllow: /\nDisallow: /app\nDisallow: /login\nDisallow: /signup\nDisallow: /index.html\nDisallow: /api/\nDisallow: /admin\nSitemap: ${origin}/sitemap.xml\n`;
+      res.writeHead(200, { ...(res.securityHeaders || securityHeaders), 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
+      return res.end(req.method === 'HEAD' ? undefined : text);
+    }
+    if (url.pathname === '/sitemap.xml') {
+      const xml = sitemapXml(origin);
+      res.writeHead(200, { ...(res.securityHeaders || securityHeaders), 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
+      return res.end(req.method === 'HEAD' ? undefined : xml);
+    }
+    let requested = PUBLIC_PAGES.get(url.pathname);
+    const privateApp = ['/app', '/login', '/signup', '/index.html'].includes(url.pathname);
+    if (privateApp) requested = 'index.html';
+    if (url.pathname === '/favicon.ico') requested = 'favicon.ico';
+    else if (url.pathname === '/favicon.svg') requested = 'favicon.svg';
+    else if (url.pathname === '/site.webmanifest') requested = 'brand/site.webmanifest';
+    else if (url.pathname.startsWith('/brand/')) {
+      const asset = url.pathname.slice('/brand/'.length);
+      if (PUBLIC_BRAND_ASSETS.has(asset)) requested = `brand/${asset}`;
+    } else if (!requested && !privateApp) {
+      const asset = decodeURIComponent(url.pathname.slice(1));
+      if (!asset.includes('..') && !asset.includes('\\') && !asset.includes('/')) requested = asset;
+    }
+    if (!requested || requested.includes('..') || requested.includes('\\')) return safeError(res, 404, 'NOT_FOUND', 'This page was not found.');
     const filePath = path.join(WEB_ROOT, requested);
     let bytes;
     try { bytes = await readFile(filePath); }
     catch { return safeError(res, 404, 'NOT_FOUND', 'This page was not found.'); }
-    const type = requested.endsWith('.html') ? 'text/html; charset=utf-8' : requested.endsWith('.css') ? 'text/css; charset=utf-8' : requested.endsWith('.js') || requested.endsWith('.mjs') ? 'text/javascript; charset=utf-8' : 'application/octet-stream';
-    res.writeHead(200, { ...(res.securityHeaders || securityHeaders), 'Content-Type': type, 'Cache-Control': 'no-store', 'Content-Length': bytes.length });
+    const type = requested.endsWith('.html') ? 'text/html; charset=utf-8' : requested.endsWith('.css') ? 'text/css; charset=utf-8' : requested.endsWith('.js') || requested.endsWith('.mjs') ? 'text/javascript; charset=utf-8' : requested.endsWith('.svg') ? 'image/svg+xml' : requested.endsWith('.png') ? 'image/png' : requested.endsWith('.ico') ? 'image/x-icon' : requested.endsWith('.webmanifest') ? 'application/manifest+json; charset=utf-8' : 'application/octet-stream';
+    let body = bytes;
+    const isPrivateApp = privateApp;
+    if (requested.endsWith('.html')) {
+      const nonce = randomBytes(18).toString('base64');
+      let html = bytes.toString('utf8').replaceAll('https://leadsense-mvp.onrender.com', origin);
+      if (isPrivateApp) {
+        if (!/<meta\s+name=["']robots["']/i.test(html)) html = html.replace('</head>', '  <meta name="robots" content="noindex,nofollow">\n</head>');
+      } else {
+        const token = process.env.SEARCH_CONSOLE_VERIFICATION_TOKEN || '';
+        const verify = /^[A-Za-z0-9_-]{10,120}$/.test(token) ? `<meta name="google-site-verification" content="${token}">` : '';
+        html = html.replace('</head>', `${verify}<meta name="leadsense-analytics" content="consent-gated">${structuredDataFor(url.pathname, origin)}\n</head>`);
+      }
+      html = html.replaceAll('{{CSP_NONCE}}', nonce);
+      body = Buffer.from(html);
+      res.securityHeaders = securityHeadersFor(req, nonce);
+    }
+    const cacheControl = isPrivateApp ? 'no-store' : requested.endsWith('.html') ? 'public, max-age=0, must-revalidate' : 'public, max-age=3600';
+    const extra = isPrivateApp ? { 'X-Robots-Tag': 'noindex, nofollow' } : {};
+    res.writeHead(200, { ...(res.securityHeaders || securityHeaders), 'Content-Type': type, 'Cache-Control': cacheControl, 'Content-Length': body.length, ...extra });
     if (req.method === 'HEAD') return res.end();
-    return res.end(bytes);
+    return res.end(body);
   } catch (error) {
     const status = Number(error?.status) || 500;
     const code = error?.code || 'SERVER_ERROR';

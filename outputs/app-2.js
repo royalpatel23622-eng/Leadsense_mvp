@@ -223,6 +223,7 @@ document.addEventListener('submit',async event=>{
   const url=$('#websiteIntelligenceUrl')?.value.trim();
   if(!url){toast('Enter a public website address first.');return}
   websiteIntelligenceBusy=true;
+  window.leadSenseTrack?.('scan_started');
   websiteIntelligenceResult=null;
   document.querySelector('.website-intelligence-report')?.remove();
   const button=event.target.querySelector('button[type="submit"]');
@@ -233,6 +234,7 @@ document.addEventListener('submit',async event=>{
     const idempotencyKey=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const queued=await apiRequest('/api/websignal/scans',{method:'POST',body:JSON.stringify({url,pageLimit:Number($('#websiteIntelligencePageLimit')?.value||5),idempotency_key:idempotencyKey})});
     websiteIntelligenceResult=await waitForWebsignalScan(queued.id,progress);
+    window.leadSenseTrack?.('scan_completed');
     websiteIntelligenceBusy=false;
     render();
     window.scrollTo({top:0,behavior:'smooth'});

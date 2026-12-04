@@ -139,7 +139,7 @@ def analyze(ctx: SiteContext, col: SignalCollector) -> None:
             col.add(sig, url, f"Detected: {names(cat)}", confidence=max(t["confidence"] for t in by_cat[cat]))
     if "analytics" in by_cat:
         col.add("analytics_detected", url, f"Detected: {names('analytics')}")
-    else:
+    elif not re.search(r'<meta\s+name=["\']leadsense-analytics["\']\s+content=["\']consent-gated["\']', home.html or "", re.I):
         col.add("no_analytics_detected", url, "No known analytics script found in the homepage source or headers")
     if "chat" not in by_cat:
         col.add("no_chat_or_messaging_detected", url, "No live-chat widget or WhatsApp/messaging link found in page source")

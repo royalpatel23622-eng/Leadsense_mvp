@@ -44,6 +44,10 @@ services:
         value: 10
       - key: APP_URL
         sync: false
+      - key: GA_MEASUREMENT_ID
+        sync: false
+      - key: SEARCH_CONSOLE_VERIFICATION_TOKEN
+        sync: false
       - key: TRUSTED_CLIENT_IP_HEADER
         value: cf-connecting-ip
       - key: YOUTUBE_DAILY_SEARCH_LIMIT

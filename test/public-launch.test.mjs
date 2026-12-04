@@ -1,0 +1,90 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createAppServer } from '../server.mjs';
+
+async function withServer(services, run) {
+  const server = createAppServer(services);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  try { await run(origin); }
+  finally { await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+}
+
+test('public marketing routes render unique SEO metadata and structured data', async () => {
+  const routes = ['/', '/features', '/youtube-discovery', '/website-intelligence', '/about', '/contact', '/faq', '/privacy.html', '/data-use.html', '/terms.html'];
+  await withServer({}, async origin => {
+    const titles = new Set();
+    for (const route of routes) {
+      const response = await fetch(origin + route);
+      const html = await response.text();
+      assert.equal(response.status, 200, route);
+      assert.match(html, /<title>[^<]+<\/title>/, route);
+      assert.match(html, /<meta name="description" content="[^"]+"/i, route);
+      assert.match(html, /<link rel="canonical" href="https:\/\/leadsense-mvp\.onrender\.com\//, route);
+      assert.match(html, /property="og:title"/, route);
+      assert.match(html, /property="og:image"/, route);
+      assert.match(html, /name="twitter:card"/, route);
+      assert.match(html, /application\/ld\+json/, route);
+      const structured = [...html.matchAll(/<script type="application\/ld\+json"[^>]*>(.*?)<\/script>/gis)].map(match => JSON.parse(match[1]));
+      assert.ok(structured.some(item => item['@type'] === 'Organization'), `Organization JSON-LD on ${route}`);
+      if (route === '/faq') assert.ok(structured.some(item => item['@type'] === 'FAQPage'), 'FAQ JSON-LD matches the FAQ route');
+      assert.match(html, /name="robots" content="index,follow"/, route);
+      const title = html.match(/<title>([^<]+)<\/title>/)[1];
+      assert.equal(titles.has(title), false, `duplicate title: ${title}`);
+      titles.add(title);
+      assert.equal((html.match(/<h1\b/gi) || []).length, 1, `one H1 on ${route}`);
+    }
+  });
+});
+
+test('robots, sitemap, favicon and manifest responses are valid and exclude the private app', async () => {
+  await withServer({}, async origin => {
+    const robots = await fetch(origin + '/robots.txt');
+    assert.equal(robots.status, 200);
+    const robotText = await robots.text();
+    assert.match(robotText, /Disallow: \/app/);
+    assert.match(robotText, /Sitemap: https:\/\/leadsense-mvp\.onrender\.com\/sitemap\.xml/);
+    const sitemap = await fetch(origin + '/sitemap.xml');
+    const xml = await sitemap.text();
+    assert.equal(sitemap.status, 200);
+    assert.match(sitemap.headers.get('content-type'), /application\/xml/);
+    assert.match(xml, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
+    assert.match(xml, /<loc>https:\/\/leadsense-mvp\.onrender\.com\/website-intelligence<\/loc>/);
+    assert.doesNotMatch(xml, /\/app|\/api\//);
+    for (const asset of ['/favicon.ico', '/favicon.svg', '/brand/favicon-32.png', '/brand/favicon-180.png', '/brand/favicon-192.png', '/brand/favicon-512.png', '/site.webmanifest', '/brand/social-preview.png', '/brand/leadsense-lockup.png']) {
+      assert.equal((await fetch(origin + asset)).status, 200, asset);
+    }
+    const app = await fetch(origin + '/app');
+    assert.equal(app.status, 200);
+    assert.match(app.headers.get('x-robots-tag'), /noindex/);
+    assert.match(await app.text(), /name="robots" content="noindex,nofollow"/);
+    assert.equal((await fetch(origin + '/api/admin/enquiries')).status, 401, 'the contact inbox is not public');
+  });
+});
+
+test('public configuration exposes only a valid optional GA measurement id', async () => {
+  await withServer({}, async origin => {
+    const response = await fetch(origin + '/api/public-config');
+    assert.equal(response.status, 200);
+    const json = await response.json();
+    assert.deepEqual(Object.keys(json), ['analytics']);
+    assert.deepEqual(Object.keys(json.analytics), ['measurementId']);
+    assert.ok(json.analytics.measurementId === null || /^G-[A-Z0-9]+$/.test(json.analytics.measurementId));
+  });
+});
+
+test('contact form validates, ignores honeypot submissions, and stores valid messages server-side', async () => {
+  const stored = [];
+  await withServer({ saveContactEnquiry: async row => stored.push(row) }, async origin => {
+    const submit = body => fetch(origin + '/api/contact', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify(body) });
+    let response = await submit({ name: 'A User', email: 'not-an-email', subject: 'Hello', message: 'This is a sufficiently long message.' });
+    assert.equal(response.status, 400);
+    assert.equal(stored.length, 0);
+    response = await submit({ name: 'Bot', email: 'bot@example.com', subject: 'Spam', message: 'A sufficiently long spam message here.', website: 'https://spam.example' });
+    assert.equal(response.status, 202);
+    assert.equal(stored.length, 0);
+    response = await submit({ name: 'A User', email: 'USER@example.com', subject: 'Product question', message: 'I would like to ask about the public discovery features.' });
+    assert.equal(response.status, 202);
+    assert.deepEqual(stored, [{ name: 'A User', email: 'user@example.com', subject: 'Product question', message: 'I would like to ask about the public discovery features.' }]);
+  });
+});

@@ -22,8 +22,9 @@ For a new project, apply:
 6. `migrations/006_shared_api_rate_limits.sql`
 7. `migrations/007_restrict_profile_trigger_rpc.sql`
 8. `migrations/008_ai_usage_limits.sql` (only when enabling Groq; it is safe to leave unapplied while AI is disabled)
+9. `migrations/009_public_contact_enquiries.sql` (required for the public contact form)
 
-For an existing project that has already applied migrations 002–006, apply 007, then optionally 008 when enabling Groq. For a project partway through the order, continue with the first missing migration. Do not rerun earlier files to try to repair a failed migration.
+For an existing project that has already applied migrations 002–006, apply 007, then 008 if enabling AI, and 009 to enable contact-form submissions. For a project partway through the order, continue with the first missing migration. Do not rerun earlier files to try to repair a failed migration.
 
 Migrations 004 and 005 schedule `pg_cron` jobs. Supabase must support and have the `pg_cron` extension enabled. If the extension or the `cron` schema is unavailable, stop and enable the supported extension in the Supabase dashboard before retrying the failed migration.
 

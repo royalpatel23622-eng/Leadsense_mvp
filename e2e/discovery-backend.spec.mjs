@@ -127,7 +127,7 @@ test('real browser search uses the app discovery route, preserves filters on con
   await page.context().addCookies([{ name: 'leadsense_at', value: 'active-test-session', url: baseUrl }]);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto(baseUrl);
+  await page.goto(`${baseUrl}/app`);
   await page.locator('[data-view="discover"]').first().click();
   await page.locator('#creatorQuery').fill('gaming creators');
   await page.locator('#countryFilter').selectOption('US');
@@ -163,7 +163,7 @@ test('creator profile saves to the private workspace and supports evidence and c
   await page.context().addCookies([{ name: 'leadsense_at', value: 'active-test-session', url: baseUrl }]);
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
-  await page.goto(baseUrl);
+  await page.goto(`${baseUrl}/app`);
   await page.locator('#creatorQuery').fill('design tools');
   await page.locator('#countryFilter').selectOption('all');
   await page.locator('#searchBtn').click();
