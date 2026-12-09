@@ -1902,7 +1902,7 @@ async function handle(req, res, services = {}) {
       body = Buffer.from(html);
       res.securityHeaders = securityHeadersFor(req, nonce);
     }
-    const cacheControl = isPrivateApp ? 'no-store' : requested.endsWith('.html') ? 'public, max-age=0, must-revalidate' : 'public, max-age=3600';
+    const cacheControl = isPrivateApp || requested === 'auth.js' ? 'no-store' : requested.endsWith('.html') ? 'public, max-age=0, must-revalidate' : 'public, max-age=3600';
     const extra = isPrivateApp ? { 'X-Robots-Tag': 'noindex, nofollow' } : {};
     res.writeHead(200, { ...(res.securityHeaders || securityHeaders), 'Content-Type': type, 'Cache-Control': cacheControl, 'Content-Length': body.length, ...extra });
     if (req.method === 'HEAD') return res.end();
