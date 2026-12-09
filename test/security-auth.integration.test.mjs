@@ -25,6 +25,7 @@ let upstreamCalls = [];
 let websiteScanCalls = [];
 let websiteScanOptions = [];
 let websignalCalls = [];
+let authFailure = null;
 
 function response(data, status = 200, headers = {}) {
   return new Response(data == null ? null : JSON.stringify(data), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -35,7 +36,12 @@ globalThis.fetch = async (input, init = {}) => {
   upstreamCalls.push({ url, method: init.method || 'GET', headers: init.headers || {}, body: init.body ? JSON.parse(init.body) : undefined });
   if (url.hostname !== 'supabase.test') throw new Error(`Unexpected fetch ${url}`);
   if (url.pathname === '/auth/v1/signup') return response({ id: userId });
-  if (url.pathname === '/auth/v1/token' && url.searchParams.get('grant_type') === 'password') return response({ access_token: 'issued-access', refresh_token: 'issued-refresh', expires_in: 3600, user: { id: userId } });
+  if (url.pathname === '/auth/v1/token' && url.searchParams.get('grant_type') === 'password') {
+    if (authFailure === 'network') throw new TypeError('network unavailable');
+    if (authFailure === 'credentials') return response({ error: 'invalid_grant', error_code: 'invalid_credentials', msg: 'Invalid login credentials' }, 400);
+    if (authFailure === 'key') return response({ message: 'Invalid API key' }, 401);
+    return response({ access_token: 'issued-access', refresh_token: 'issued-refresh', expires_in: 3600, user: { id: userId } });
+  }
   if (url.pathname === '/auth/v1/token' && url.searchParams.get('grant_type') === 'refresh_token') return response({ access_token: 'renewed-access', refresh_token: 'renewed-refresh', expires_in: 3600, user: { id: userId, email: 'member@example.com' } });
   if (url.pathname === '/auth/v1/user') return init.headers?.Authorization === 'Bearer expired' ? response({ message: 'expired' }, 401) : response({ id: userId, email: 'member@example.com' });
   if (url.pathname.startsWith('/auth/v1/logout')) return revocationFail ? response({ message: 'failed' }, 503) : response(null, 204);
@@ -109,16 +115,22 @@ after(async () => {
   globalThis.fetch = originalFetch;
 });
 
-function reset() { rows = []; taskRows = []; upstreamCalls = []; websiteScanCalls = []; websiteScanOptions = []; websignalCalls = []; revocationFail = false; rateLimitFail = false; }
+function reset() { rows = []; taskRows = []; upstreamCalls = []; websiteScanCalls = []; websiteScanOptions = []; websignalCalls = []; revocationFail = false; rateLimitFail = false; authFailure = null; }
 
 test('signup validates its inputs and login sets secure server-managed session cookies', async () => {
   reset();
   const weak = await originalFetch(`${baseUrl}/api/auth/signup`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'test@example.com', password: 'short' }) });
   assert.equal(weak.status, 400);
   assert.equal((await weak.json()).error.code, 'WEAK_PASSWORD');
-  const signup = await originalFetch(`${baseUrl}/api/auth/signup`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'Test@Example.com', password: 'long-password-123' }) });
+  const missingTerms = await originalFetch(`${baseUrl}/api/auth/signup`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'Test@Example.com', password: 'long-password-123' }) });
+  assert.equal(missingTerms.status, 400);
+  assert.equal((await missingTerms.json()).error.code, 'TERMS_ACCEPTANCE_REQUIRED');
+  assert.equal(upstreamCalls.some(call => call.url.pathname === '/auth/v1/signup'), false, 'signup is rejected before reaching Supabase');
+  const signup = await originalFetch(`${baseUrl}/api/auth/signup`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'Test@Example.com', password: 'long-password-123', termsAccepted: true }) });
   assert.equal(signup.status, 202);
   assert.equal(upstreamCalls.find(call => call.url.pathname === '/auth/v1/signup').body.email, 'test@example.com');
+  assert.match(upstreamCalls.find(call => call.url.pathname === '/auth/v1/signup').body.data.terms_accepted_at, /^\d{4}-\d\d-\d\dT/);
+  assert.equal(upstreamCalls.find(call => call.url.pathname === '/auth/v1/signup').body.data.terms_version, '2026-12-09');
   const login = await originalFetch(`${baseUrl}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'member@example.com', password: 'long-password-123' }) });
   assert.equal(login.status, 200);
   assert.equal((await login.json()).user.id, userId);
@@ -126,6 +138,25 @@ test('signup validates its inputs and login sets secure server-managed session c
   assert.equal(cookies.length, 2);
   assert.ok(cookies.every(cookie => cookie.includes('HttpOnly') && cookie.includes('SameSite=Lax')));
   assert.ok(cookies[0].includes('issued-access'));
+});
+
+test('sign-in explains invalid credentials, rejects a bad Supabase key safely, and sanitizes network errors', async () => {
+  reset();
+  const login = () => originalFetch(`${baseUrl}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'member@example.com', password: 'long-password-123' }) });
+  authFailure = 'credentials';
+  let result = await login();
+  assert.equal(result.status, 401);
+  assert.equal((await result.json()).error.code, 'AUTH_INVALID_CREDENTIALS');
+  authFailure = 'key';
+  result = await login();
+  assert.equal(result.status, 503);
+  assert.equal((await result.json()).error.code, 'AUTH_CONFIGURATION_INVALID');
+  authFailure = 'network';
+  result = await login();
+  assert.equal(result.status, 503);
+  const body = await result.json();
+  assert.equal(body.error.code, 'AUTH_PROVIDER_UNAVAILABLE');
+  assert.doesNotMatch(JSON.stringify(body), /network unavailable|secret|password/i);
 });
 
 test('refreshing an expired access token replaces the session cookies', async () => {

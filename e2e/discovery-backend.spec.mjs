@@ -114,7 +114,7 @@ globalThis.fetch = async (input, init = {}) => {
 
 test.beforeAll(async () => {
   const { createAppServer } = await import('../server.mjs');
-  server = createAppServer();
+  server = createAppServer({ currentUser: async req => String(req.headers.cookie || '').includes('leadsense_at=active-test-session') ? { id: userId, email: 'member@example.com', role: 'member', plan: 'free' } : null });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 });

@@ -325,16 +325,41 @@ function sessionCookies(tokens, clear = false) {
   ];
 }
 
-async function supabaseAuth(pathname, { method = 'GET', body, accessToken } = {}) {
+async function supabaseAuth(pathname, { method = 'GET', body, accessToken } = {}, fetchImpl = fetch) {
   if (!SUPABASE_URL || !SUPABASE_AUTH_KEY) throw Object.assign(new Error('Sign-in is not configured. Add your Supabase project URL and API key to the server settings.'), { status: 503, code: 'AUTH_NOT_CONFIGURED' });
   const headers = { apikey: SUPABASE_AUTH_KEY, Accept: 'application/json' };
   if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const response = await fetch(`${SUPABASE_URL}/auth/v1${pathname}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(12_000) });
+  let response;
+  try {
+    response = await fetchImpl(`${SUPABASE_URL}/auth/v1${pathname}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(12_000) });
+  } catch (cause) {
+    const kind = cause?.name === 'AbortError' || cause?.name === 'TimeoutError' ? 'timeout' : cause?.name === 'TypeError' ? 'network' : 'request';
+    console.error('[auth] Supabase request failed', { endpoint: pathname.split('?')[0], kind });
+    throw Object.assign(new Error('Sign-in is temporarily unavailable. Check the Supabase project URL and server API key, then try again.'), { status: 503, code: 'AUTH_PROVIDER_UNAVAILABLE' });
+  }
   const data = await response.json().catch(() => null);
   if (!response.ok) {
-    const message = response.status === 400 || response.status === 422 ? (data?.msg || data?.message || data?.error_description || 'Check your email and password, then try again.') : 'Supabase sign-in is temporarily unavailable.';
-    throw Object.assign(new Error(message), { status: response.status >= 500 ? 503 : response.status, code: response.status === 400 ? 'AUTH_INVALID_CREDENTIALS' : 'AUTH_PROVIDER_ERROR' });
+    const upstreamCode = String(data?.error_code || data?.code || '').toLowerCase();
+    const providerMessage = String(data?.msg || data?.message || data?.error_description || '').toLowerCase();
+    const invalidApiKey = response.status === 401 && (upstreamCode.includes('api_key') || providerMessage.includes('api key'));
+    const invalidCredentials = upstreamCode === 'invalid_credentials' || upstreamCode === 'invalid_grant' || providerMessage.includes('invalid login credentials');
+    const tooManyRequests = response.status === 429;
+    const status = invalidApiKey || response.status >= 500 ? 503 : tooManyRequests ? 429 : invalidCredentials ? 401 : response.status;
+    const code = invalidApiKey ? 'AUTH_CONFIGURATION_INVALID' : response.status >= 500 ? 'AUTH_PROVIDER_UNAVAILABLE' : tooManyRequests ? 'AUTH_RATE_LIMITED' : invalidCredentials ? 'AUTH_INVALID_CREDENTIALS' : 'AUTH_PROVIDER_ERROR';
+    const message = invalidApiKey
+      ? 'Sign-in is not configured correctly. The site administrator should check the Supabase project URL and API key.'
+      : response.status >= 500
+        ? 'Sign-in is temporarily unavailable. Please try again shortly.'
+        : tooManyRequests
+          ? 'Too many sign-in attempts. Wait a moment and try again.'
+          : invalidCredentials
+            ? 'Email or password is incorrect.'
+            : response.status === 400 || response.status === 422
+              ? (data?.msg || data?.message || data?.error_description || 'Check the information and try again.')
+              : 'Supabase could not complete this request. Please try again.';
+    console.error('[auth] Supabase rejected request', { endpoint: pathname.split('?')[0], upstreamStatus: response.status, upstreamCode: /^[a-z0-9_.-]{1,80}$/i.test(upstreamCode) ? upstreamCode : 'unknown', code });
+    throw Object.assign(new Error(message), { status, code });
   }
   return data;
 }
@@ -1241,7 +1266,9 @@ async function handleApi(req, res, url, services = {}) {
     const password = requireText(body.password, 'Password', 256);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw Object.assign(new Error('Enter a valid email address.'), { status: 400, code: 'INVALID_EMAIL' });
     if (password.length < 12) throw Object.assign(new Error('Use a password with at least 12 characters.'), { status: 400, code: 'WEAK_PASSWORD' });
-    const data = await supabaseAuth('/signup', { method: 'POST', body: { email, password } });
+    if (body.termsAccepted !== true && body.termsAccepted !== 'true') throw Object.assign(new Error('Please agree to the Terms of Service and Privacy Policy before creating your account.'), { status: 400, code: 'TERMS_ACCEPTANCE_REQUIRED' });
+    const termsAcceptedAt = new Date().toISOString();
+    const data = await (services.supabaseAuth || ((pathname, options) => supabaseAuth(pathname, options, services.fetch || fetch)))('/signup', { method: 'POST', body: { email, password, data: { terms_accepted_at: termsAcceptedAt, terms_version: '2026-12-09' } } });
     return send(res, 202, { ok: true, confirmationRequired: !data?.access_token, message: data?.access_token ? 'Account created. You can now sign in.' : 'Account created. Check your email to confirm it, then sign in.' });
   }
 
@@ -1249,8 +1276,9 @@ async function handleApi(req, res, url, services = {}) {
     const body = await readJson(req, 8_000);
     const email = requireText(body.email, 'Email', 254).toLowerCase();
     const password = requireText(body.password, 'Password', 256);
-    const tokens = await supabaseAuth('/token?grant_type=password', { method: 'POST', body: { email, password } });
-    const rows = await dbRequest('app_users', { query: new URLSearchParams({ select: 'id,email,role,status,plan,search_limit_override,created_at', id: `eq.${tokens.user.id}`, limit: '1' }).toString() });
+    const authRequest = services.supabaseAuth || ((pathname, options) => supabaseAuth(pathname, options, services.fetch || fetch));
+    const tokens = await authRequest('/token?grant_type=password', { method: 'POST', body: { email, password } });
+    const rows = await (services.dbRequest || dbRequest)('app_users', { query: new URLSearchParams({ select: 'id,email,role,status,plan,search_limit_override,created_at', id: `eq.${tokens.user.id}`, limit: '1' }).toString() });
     const profile = rows?.[0];
     if (!profile) throw Object.assign(new Error('Account tables are not ready. Apply migrations/002_accounts_search_history.sql in Supabase, then sign in again.'), { status: 503, code: 'PROFILE_SCHEMA_NOT_READY' });
     if (profile.status !== 'active') throw Object.assign(new Error('This account is currently paused. Contact the workspace administrator.'), { status: 403, code: 'ACCOUNT_SUSPENDED' });
@@ -1807,7 +1835,19 @@ async function handle(req, res, services = {}) {
     }
     let requested = PUBLIC_PAGES.get(url.pathname);
     const privateApp = ['/app', '/login', '/signup', '/index.html'].includes(url.pathname);
-    if (privateApp) requested = 'index.html';
+    if (url.pathname === '/app' || url.pathname === '/index.html') {
+      let user = null;
+      try { user = await (services.currentUser || currentUser)(req, res); }
+      catch { return safeError(res, 503, 'AUTH_PROVIDER_UNAVAILABLE', 'Sign-in is temporarily unavailable. Please try again shortly.'); }
+      if (!user) {
+        const next = `${url.pathname === '/index.html' ? '/app' : url.pathname}${url.search}`;
+        res.writeHead(303, { ...(res.securityHeaders || securityHeaders), Location: `/login?next=${encodeURIComponent(next)}`, 'Cache-Control': 'no-store' });
+        return res.end();
+      }
+      requested = 'index.html';
+    } else if (url.pathname === '/login' || url.pathname === '/signup') {
+      requested = 'auth-page.html';
+    }
     if (url.pathname === '/favicon.ico') requested = 'favicon.ico';
     else if (url.pathname === '/favicon.svg') requested = 'favicon.svg';
     else if (url.pathname === '/site.webmanifest') requested = 'brand/site.webmanifest';
@@ -1831,6 +1871,7 @@ async function handle(req, res, services = {}) {
       let html = bytes.toString('utf8').replaceAll('https://leadsense-mvp.onrender.com', origin);
       if (isPrivateApp) {
         if (!/<meta\s+name=["']robots["']/i.test(html)) html = html.replace('</head>', '  <meta name="robots" content="noindex,nofollow">\n</head>');
+        html = html.replace('<script src="/auth.js"></script>', `<script nonce="${nonce}" src="/auth.js"></script>`);
       } else {
         const token = process.env.SEARCH_CONSOLE_VERIFICATION_TOKEN || '';
         const verify = /^[A-Za-z0-9_-]{10,120}$/.test(token) ? `<meta name="google-site-verification" content="${token}">` : '';

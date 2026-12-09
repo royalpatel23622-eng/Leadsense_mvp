@@ -31,3 +31,11 @@
 
 .side-policy-links{display:flex;gap:13px;padding:0 8px 13px;font-size:10px;color:#77777f}.side-policy-links a:hover{color:var(--blue);text-decoration:underline;text-underline-offset:3px}.policy-page{min-height:100vh;padding:26px 18px 64px}.policy-header{width:min(100%,960px);margin:0 auto 22px;display:flex;align-items:center;justify-content:space-between;gap:16px}.policy-header .brand{margin:0;font-size:20px}.policy-header nav{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:#77777f}.policy-header nav a:hover{color:var(--blue)}.policy-card{width:min(100%,960px);margin:0 auto;background:#fff;border:1px solid var(--line);border-radius:22px;padding:clamp(22px,5vw,52px);box-shadow:var(--shadow)}.policy-card h1{font-size:clamp(32px,5vw,48px);line-height:1.02;letter-spacing:-.07em;margin:8px 0 12px}.policy-card h2{font-size:18px;letter-spacing:-.04em;margin:28px 0 8px}.policy-card p,.policy-card li{font-size:14px;line-height:1.75;color:#65646c}.policy-card ul{padding-left:22px}.policy-card a{color:#315bd9;text-decoration:underline;text-underline-offset:3px}.policy-updated{font-size:11px;color:#96959c}.policy-callout{padding:16px 18px;border-radius:14px;background:linear-gradient(120deg,#eef3ff,#f2edff);color:#55545c;font-size:13px;line-height:1.65;margin:20px 0}.policy-footer{width:min(100%,960px);margin:18px auto 0;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;color:#85848c;font-size:11px}@media(max-width:600px){.policy-page{padding:14px 12px 38px}.policy-header{align-items:flex-start;flex-direction:column}.policy-header nav{gap:12px}.policy-card{border-radius:17px}}
 .brand img{display:block;width:160px;height:auto}.auth-brand img{display:block;width:180px;height:auto}
+
+/* Mobile navigation: a dedicated backdrop captures outside taps without leaking them to the page. */
+.sidebar-backdrop{display:none}
+@media(max-width:760px){
+  .sidebar{z-index:21}
+  .sidebar-backdrop.visible{display:block;position:fixed;inset:0;z-index:20;width:100%;height:100%;padding:0;border:0;background:rgba(24,24,30,.38);touch-action:none}
+  body.menu-open{overflow:hidden;overscroll-behavior:none}
+}

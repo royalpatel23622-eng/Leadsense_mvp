@@ -107,7 +107,12 @@ class SiteServer:
                 self.end_headers()
                 try:
                     self.wfile.write(data)
-                except (BrokenPipeError, ConnectionResetError):
+                # Clients under test sometimes time out or cancel a scan before
+                # this handler finishes writing. On newer Python runtimes,
+                # WinError 10053/10054 surface as other OSError subclasses.
+                # Treat every socket write failure as a disconnected client so
+                # a daemon request thread does not emit a traceback at shutdown.
+                except OSError:
                     pass
 
         self.hits: list[str] = []

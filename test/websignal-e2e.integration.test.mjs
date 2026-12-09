@@ -120,7 +120,9 @@ after(async () => {
     await new Promise(resolve => python.once('exit', resolve));
   }
   if (siteServer) await new Promise(resolve => siteServer.close(resolve));
-  if (testDirectory) await rm(testDirectory, { recursive: true, force: true });
+  // SQLite's WAL/SHM handles may take a moment to release on Windows after
+  // the Python service exits. Let Node retry transient EBUSY unlink errors.
+  if (testDirectory) await rm(testDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test('LeadSense proxies an authenticated scan through real WebSignal and persists its report in the test database', async (t) => {

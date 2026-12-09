@@ -67,12 +67,42 @@ test('robots, sitemap, favicon and manifest responses are valid and exclude the 
     for (const asset of ['/favicon.ico', '/favicon.svg', '/brand/favicon-32.png', '/brand/favicon-180.png', '/brand/favicon-192.png', '/brand/favicon-512.png', '/site.webmanifest', '/brand/social-preview.png', '/brand/leadsense-lockup.png']) {
       assert.equal((await fetch(origin + asset)).status, 200, asset);
     }
-    const app = await fetch(origin + '/app');
-    assert.equal(app.status, 200);
-    assert.match(app.headers.get('x-robots-tag'), /noindex/);
-    assert.match(await app.text(), /name="robots" content="noindex,nofollow"/);
+    const app = await fetch(origin + '/app', { redirect: 'manual' });
+    assert.equal(app.status, 303, 'unauthenticated users are redirected before the app HTML is served');
+    assert.equal(app.headers.get('location'), '/login?next=%2Fapp');
+    const login = await fetch(origin + '/login');
+    const loginHtml = await login.text();
+    assert.equal(login.status, 200);
+    assert.match(login.headers.get('x-robots-tag'), /noindex/);
+    assert.match(loginHtml, /name="robots" content="noindex,nofollow"/);
+    assert.match(loginHtml, /id="authGate"/);
+    assert.doesNotMatch(loginHtml, /app-1\.js|id="content"/);
+    const signup = await fetch(origin + '/signup');
+    assert.match(await signup.text(), /id="authGate"/);
     assert.equal((await fetch(origin + '/api/admin/enquiries')).status, 401, 'the contact inbox is not public');
   });
+});
+
+test('public page forms and API calls use same-origin paths rather than localhost endpoints', async () => {
+  const { readdir, readFile } = await import('node:fs/promises');
+  const files = (await readdir(new URL('../outputs/', import.meta.url))).filter(name => name.endsWith('.html') || name.endsWith('.js'));
+  for (const file of files) {
+    const source = await readFile(new URL(`../outputs/${file}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /localhost:3000|127\.0\.0\.1:3000/i, `${file} must not call a developer localhost server`);
+    if (file.endsWith('.html') && file !== 'index.html') {
+      const forms = [...source.matchAll(/<form\b([^>]*)>/gi)];
+      for (const form of forms) assert.doesNotMatch(form[1], /action=["']https?:/i, `${file} form must submit to this application`);
+    }
+  }
+});
+
+test('signup terms migration is additive and leaves existing profile rows untouched', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const migration = await readFile(new URL('../migrations/20261209120000_signup_terms_acceptance.sql', import.meta.url), 'utf8');
+  assert.match(migration, /add column if not exists terms_accepted_at timestamptz/i);
+  assert.match(migration, /add column if not exists terms_version text/i);
+  assert.match(migration, /on conflict \(id\) do update set email = excluded\.email/i);
+  assert.doesNotMatch(migration, /\bdelete\s+from\b|\bdrop\s+table\b/i);
 });
 
 test('public configuration exposes only a valid optional GA measurement id', async () => {
