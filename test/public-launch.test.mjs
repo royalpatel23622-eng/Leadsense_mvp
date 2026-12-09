@@ -98,7 +98,7 @@ test('public page forms and API calls use same-origin paths rather than localhos
 
 test('signup terms migration is additive and leaves existing profile rows untouched', async () => {
   const { readFile } = await import('node:fs/promises');
-  const migration = await readFile(new URL('../migrations/20261209120000_signup_terms_acceptance.sql', import.meta.url), 'utf8');
+  const migration = await readFile(new URL('../migrations/20261209053736_signup_terms_acceptance.sql', import.meta.url), 'utf8');
   assert.match(migration, /add column if not exists terms_accepted_at timestamptz/i);
   assert.match(migration, /add column if not exists terms_version text/i);
   assert.match(migration, /on conflict \(id\) do update set email = excluded\.email/i);
