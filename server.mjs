@@ -366,16 +366,37 @@ async function supabaseAuth(pathname, { method = 'GET', body, accessToken } = {}
 
 async function currentUser(req, res) {
   let accessToken = cookieValue(req, 'leadsense_at');
-  if (!accessToken) return null;
+  const refreshToken = cookieValue(req, 'leadsense_rt');
+  if (!accessToken && !refreshToken) return null;
+  const refreshSession = async () => {
+    try {
+      const tokens = await supabaseAuth('/token?grant_type=refresh_token', { method: 'POST', body: { refresh_token: refreshToken } });
+      res.setHeader('Set-Cookie', sessionCookies(tokens));
+      return tokens.user;
+    } catch (refreshError) {
+      // An expired refresh token means the session ended. Provider/network
+      // failures stay errors so they cannot masquerade as a signed-out user.
+      if (![400, 401].includes(Number(refreshError.status))) throw refreshError;
+      res.setHeader('Set-Cookie', sessionCookies(null, true));
+      return null;
+    }
+  };
   let authUser;
-  try { authUser = await supabaseAuth('/user', { accessToken }); }
-  catch (error) {
-    const refreshToken = cookieValue(req, 'leadsense_rt');
-    if (!refreshToken || error.status !== 401) return null;
-    const tokens = await supabaseAuth('/token?grant_type=refresh_token', { method: 'POST', body: { refresh_token: refreshToken } });
-    res.setHeader('Set-Cookie', sessionCookies(tokens));
-    accessToken = tokens.access_token;
-    authUser = tokens.user;
+  if (!accessToken) {
+    // Access cookies expire sooner than refresh cookies. Resume from the
+    // refresh cookie instead of sending a returning user back to login.
+    authUser = await refreshSession();
+    if (!authUser) return null;
+  } else {
+    try { authUser = await supabaseAuth('/user', { accessToken }); }
+    catch (error) {
+      // Only refresh a confirmed expired/invalid access token. A temporary
+      // Supabase/network error must not start an /app ↔ /login loop.
+      if (error.status !== 401) throw error;
+      if (!refreshToken) return null;
+      authUser = await refreshSession();
+      if (!authUser) return null;
+    }
   }
   const rows = await dbRequest('app_users', { query: new URLSearchParams({ select: 'id,email,role,status,plan,search_limit_override,created_at', id: `eq.${authUser.id}`, limit: '1' }).toString() });
   const profile = rows?.[0];

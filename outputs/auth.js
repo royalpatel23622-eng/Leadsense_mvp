@@ -15,6 +15,7 @@
     .auth-form-side{padding:42px;display:grid;place-items:center}.auth-card{width:min(100%,390px)}.auth-card h1{font-size:30px;letter-spacing:-.06em;margin:0 0 8px}.auth-card>p{font-size:13px;line-height:1.6;color:#77777f;margin:0 0 23px}.auth-card label{display:grid;gap:7px;margin:14px 0;font-size:12px;font-weight:650}.auth-card input{width:100%;min-height:45px;border:1px solid #e8e6e1;border-radius:11px;padding:12px;font:inherit;font-size:13px}.auth-card input:focus{border-color:#9eaeff;outline:3px solid #416cf620}.auth-card .auth-consent{display:flex;align-items:flex-start;gap:9px;font-weight:500;line-height:1.55}.auth-card .auth-consent input{width:17px;height:17px;min-height:17px;padding:0;margin:1px 0 0;flex:0 0 auto;accent-color:#416cf6}.auth-consent a,.auth-back{color:#416cf6;text-decoration:underline;text-underline-offset:3px}.auth-back{display:inline-block;margin-bottom:22px;font-size:12px;font-weight:650}.auth-actions{display:grid;gap:10px;margin-top:19px}.auth-actions button{width:100%;min-height:46px;justify-content:center;font-size:12px}.auth-switch{margin-top:19px;text-align:center;font-size:12px;color:#6d6c74}.auth-switch button{border:0;background:none;color:#416cf6;font-weight:700;cursor:pointer;padding:5px}.auth-legal-links{display:flex;justify-content:center;gap:18px;flex-wrap:wrap;margin:22px 0 0;font-size:11px;color:#77777f}.auth-legal-links a{text-decoration:underline;text-underline-offset:3px}.auth-legal-links a:hover{color:#416cf6}.auth-message{font-size:12px;line-height:1.5;color:#a8482b;background:#fff1eb;padding:10px 12px;border-radius:10px;margin-top:13px}.auth-message.success{color:#267852;background:#eaf8f0}
     @media(max-width:700px){#authGate{padding:12px;place-items:start center}.auth-layout{grid-template-columns:1fr;min-height:0;border-radius:22px}.auth-story{min-height:214px;padding:22px 23px}.auth-story-copy{margin:26px 0 13px;max-width:290px}.auth-story-copy h2{font-size:36px;margin:10px 0 7px}.auth-story-copy p{font-size:11px;max-width:260px}.auth-art{width:145px;height:145px;right:4px;bottom:8px;opacity:.72}.auth-art-ring{width:130px;height:130px}.auth-art-ring:before{inset:13px}.auth-art-ring:after{inset:29px}.auth-art-core{width:49px;height:49px;right:46px;top:50px;font-size:21px}.auth-art-dot{width:24px;height:24px;left:2px;top:20px}.auth-art-square{width:21px;height:21px}.auth-form-side{padding:24px 22px 27px}.auth-card h1{font-size:26px}.auth-card>p{font-size:12px;margin-bottom:16px}}
     @media(prefers-reduced-motion:reduce){.auth-layout,.auth-art-ring,.auth-art-core,.auth-art-dot,.auth-art-square{animation:none!important}}
+    .auth-session-notice{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:12px 0;padding:11px 14px;border:1px solid #f0d4ca;border-radius:12px;background:#fff5f0;color:#88422f;font-size:12px}.auth-session-notice button{border:0;border-radius:9px;background:#fff;color:#416cf6;font-weight:700;padding:8px 10px;cursor:pointer}
     .account-tools{display:flex;align-items:center;gap:8px}.account-tools small{font-size:10px;color:#77777f;max-width:180px;overflow:hidden;text-overflow:ellipsis}.account-tools button{border:1px solid #e8e6e1;background:#fff;border-radius:10px;padding:8px 10px;font-size:11px}
   `;
   document.head.append(styles);
@@ -60,21 +61,58 @@
     };
   }
 
+  let sessionCheckInFlight = false;
+  function showAuthMessage(message) {
+    const node = document.querySelector('#authMessage');
+    if (!node || !message) return;
+    node.className = 'auth-message';
+    node.textContent = message;
+  }
+  function showAppSessionNotice(message = 'We could not check your sign-in right now. Your workspace is still open.') {
+    let note = document.querySelector('#authSessionNotice');
+    if (!note) {
+      note = document.createElement('div');
+      note.id = 'authSessionNotice';
+      note.className = 'auth-session-notice';
+      note.setAttribute('role', 'status');
+      const copy = document.createElement('span');
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.textContent = 'Try again';
+      retry.onclick = () => start();
+      note.append(copy, retry);
+      const topbar = document.querySelector('.topbar');
+      if (topbar) topbar.insertAdjacentElement('afterend', note);
+      else document.body.prepend(note);
+    }
+    note.querySelector('span').textContent = message;
+  }
+
   async function start() {
+    if (sessionCheckInFlight) return;
+    sessionCheckInFlight = true;
     const authPage = Boolean(document.querySelector('#authGate'));
     try {
       const response = await fetch('/api/auth/session', { credentials: 'same-origin' });
       const data = await response.json().catch(() => ({}));
-      if (!response.ok || !data.authenticated) {
-        if (authPage) showGate(data?.error?.message || '');
-        else window.location.replace(authUrl('login'));
+      if (!response.ok) {
+        const message = data?.error?.message || 'We could not check your sign-in right now. Please try again.';
+        if (authPage) showAuthMessage(message);
+        else showAppSessionNotice(message);
+        return;
+      }
+      if (!data.authenticated) {
+        // /app is already protected by the server. Only a successful session
+        // response that confirms sign-out should cause a client redirect.
+        if (!authPage) window.location.replace(authUrl('login'));
         return;
       }
       if (authPage) { window.location.replace(nextPath()); return; }
+      document.querySelector('#authSessionNotice')?.remove();
       window.leadsenseUser = data.user;
       window.dispatchEvent(new CustomEvent('leadsense:authenticated', { detail: data.user }));
       const actions = document.querySelector('.top-actions');
-      if (actions) {
+      if (actions && !actions.querySelector('.account-tools')) {
         const tools = document.createElement('div'); tools.className = 'account-tools';
         const accountEmail = document.createElement('small');
         accountEmail.textContent = String(data.user.email || '');
@@ -94,8 +132,10 @@
         }
       }
     } catch {
-      if (authPage) showGate('The sign-in service could not be reached. Check your connection and try again.');
-      else window.location.replace(authUrl('login'));
+      if (authPage) showAuthMessage('The sign-in service could not be reached. Check your connection and try again.');
+      else showAppSessionNotice();
+    } finally {
+      sessionCheckInFlight = false;
     }
   }
   window.addEventListener('popstate', () => {
