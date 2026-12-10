@@ -1205,6 +1205,8 @@ function savedSearchFilters(input) {
   return { service, searchTerms, minSubscribers: min, maxSubscribers: max, declaredCountries: [...new Set(declaredCountries)], requestedCount, includeUnknownSubscribers: input.includeUnknownSubscribers !== false };
 }
 
+const ASSET_VERSION = randomBytes(8).toString('hex');
+
 async function handleApi(req, res, url, services = {}) {
   const pathname = url.pathname;
   const method = req.method || 'GET';
@@ -1906,6 +1908,8 @@ async function handle(req, res, services = {}) {
         html = html.replace('</head>', `${verify}<meta name="leadsense-analytics" content="consent-gated">${structuredDataFor(url.pathname, origin)}\n</head>`);
       }
       html = html.replaceAll('{{CSP_NONCE}}', nonce);
+      const assetVersion = encodeURIComponent(process.env.RENDER_GIT_COMMIT || ASSET_VERSION);
+      html = html.replace(/((?:src|href)=["'])(\/[^"'?]*\.(?:js|css))(["'])/g, (_, prefix, asset, quote) => prefix + asset + '?v=' + assetVersion + quote);
       body = Buffer.from(html);
       res.securityHeaders = securityHeadersFor(req, nonce);
     }

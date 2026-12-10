@@ -131,3 +131,26 @@ test('contact form validates, ignores honeypot submissions, and stores valid mes
     assert.deepEqual(stored, [{ name: 'A User', email: 'user@example.com', subject: 'Product question', message: 'I would like to ask about the public discovery features.' }]);
   });
 });
+
+test('deployment asset versions prevent cached scripts from mixing releases', async () => {
+  const previous = process.env.RENDER_GIT_COMMIT;
+  try {
+    await withServer({}, async origin => {
+      const versions = ['a'.repeat(40), 'b'.repeat(40)];
+      for (const version of versions) {
+        process.env.RENDER_GIT_COMMIT = version;
+        const response = await fetch(origin + '/login');
+        const html = await response.text();
+        const scripts = [...html.matchAll(/src="(\/[^"?]+\.js\?v=([^"]+))"/g)];
+        assert.ok(scripts.length > 0);
+        assert.ok(scripts.every(match => match[2] === version));
+        assert.match(html, /nonce="[^"]+" src="\/auth\.js\?v=/);
+        for (const [, asset] of scripts) assert.equal((await fetch(origin + asset)).status, 200);
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+      }
+    });
+  } finally {
+    if (previous === undefined) delete process.env.RENDER_GIT_COMMIT;
+    else process.env.RENDER_GIT_COMMIT = previous;
+  }
+});

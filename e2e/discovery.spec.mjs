@@ -83,7 +83,7 @@ test('discovery form submits exact filters, separates related candidates, and pr
   await useTestSession(page);
   await page.goto(`${baseUrl}/app`);
   expect(await page.locator('body').evaluate(element => getComputedStyle(element).backgroundColor)).toBe('rgb(246, 245, 241)');
-  await expect(page.locator('script[src="/product-experience.js"]')).toHaveJSProperty('isConnected', true);
+  await expect(page.locator('script[src^="/product-experience.js?v="]')).toHaveJSProperty('isConnected', true);
   await page.locator('[data-view="discover"]').first().click();
   await page.locator('#creatorQuery').fill('gaming creators');
   await page.locator('#countryFilter').selectOption('US');
