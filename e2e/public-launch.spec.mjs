@@ -10,6 +10,23 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => { if (server) await new Promise(resolve => server.close(resolve)); });
 
+test('Foundation opens service profiles and saves the entered service', async ({page}) => {
+  await page.context().addCookies([{name:'leadsense_at',value:'browser-test',url:baseUrl}]);
+  await page.route('**/api/auth/session',route=>route.fulfill({json:{authenticated:true,user:{email:'tester@example.com'}}}));
+  let saved;
+  await page.route('**/api/foundation/services',route=>{
+    if(route.request().method()==='POST') saved=route.request().postDataJSON();
+    return route.fulfill({json:saved?[{...saved,id:'saved'}]:[]});
+  });
+  await page.goto(baseUrl+'/app');
+  if(await page.locator('#menuBtn').isVisible()) await page.locator('#menuBtn').click();
+  await page.getByRole('button',{name:'My Services'}).click();
+  await page.getByLabel('Service name').fill('Video editing');
+  await page.getByRole('button',{name:'Save service'}).click();
+  await expect(page.getByText('Service saved.')).toBeVisible();
+  expect(saved.name).toBe('Video editing');
+});
+
 test('public home consent and mobile navigation work without horizontal overflow', async ({ page }) => {
   await page.goto(baseUrl);
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Find your next opportunity with less guesswork.');

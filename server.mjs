@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { foundation } from './lib/foundation.mjs';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { readFile } from 'node:fs/promises';
@@ -1538,6 +1539,12 @@ async function handleApi(req, res, url, services = {}) {
 
   const actor = await currentUser(req, res);
   if (!actor) return safeError(res, 401, 'AUTH_REQUIRED', 'Sign in to access your workspace.');
+  if (pathname.startsWith('/api/foundation/')) {
+    const result = await foundation({path:pathname.slice('/api/foundation/'.length),method,owner:actor.id,
+      input:['POST','PATCH'].includes(method)?await readJson(req,20000):{},prospectId:url.searchParams.get('prospect'),
+      db:dbRequest,scan:websignalRequest,reserve:reserveAiUsage});
+    return send(res,200,result);
+  }
 
   if (pathname === '/api/creator-leads' && method === 'GET') {
     const owner = new URLSearchParams({ user_id: `eq.${actor.id}`, order: 'updated_at.desc', limit: '250' });

@@ -49,6 +49,17 @@ window.openProspect = function(name) {
   scanPanel.className = 'website-scan-panel';
   scanPanel.innerHTML = `<div class="website-scan-intro"><div><b>Website scan</b><small>${p.website ? 'Checks up to five public pages from the saved address.' : 'Add and save a website address first.'}</small></div><button class="soft-btn" type="button" data-scan-website="${esc(p.id || '')}" ${p.id && p.website && backendState === 'connected' ? '' : 'disabled'}>Scan website ↗</button></div><div id="websiteScanReport" aria-live="polite"></div><p class="website-scan-note">Findings are page signals to review. They do not prove poor quality or that the business will buy. The scan does not measure speed, run page scripts, or collect contact details.</p>`;
   actions.before(scanPanel);
+  if (p.id && p.website) {
+    const open = document.createElement('button');
+    open.className = 'soft-btn';
+    open.type = 'button';
+    open.textContent = 'Review opportunities and drafts';
+    open.onclick = () => {
+      document.querySelector('#modalRoot').replaceChildren();
+      window.openFoundationProspect(p.id);
+    };
+    scanPanel.append(open);
+  }
 };
 
 const openProspectWithWebsiteScan = window.openProspect;
