@@ -1,3 +1,4 @@
+import { setTimeout as waitForRetry } from 'node:timers/promises';
 import http from 'node:http';
 import { foundation } from './lib/foundation.mjs';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -412,7 +413,8 @@ async function websignalRequest(pathname, userId, { method = 'GET', body } = {})
   if (!isValidWebSignalServiceUrl(WEBSIGNAL_SERVICE_URL)) {
     throw Object.assign(new Error('The WebSignal service URL must be a clean HTTPS URL in production.'), { status: 503, code: 'WEBSIGNAL_CONFIGURATION_INVALID' });
   }
-  const response = await fetch(`${WEBSIGNAL_SERVICE_URL}${pathname}`, {
+  const keyedScan = method === 'POST' && pathname === '/api/scans' && !!body?.idempotency_key;
+  const request = {
     method,
     redirect: 'error',
     headers: {
@@ -422,13 +424,44 @@ async function websignalRequest(pathname, userId, { method = 'GET', body } = {})
       Accept: 'application/json',
     },
     body: body === undefined ? undefined : JSON.stringify(body),
-    // Free Render web services may need close to a minute to wake from sleep.
-    signal: AbortSignal.timeout(75_000),
-  });
-  const text = await response.text();
-  let data = null;
-  if (text) { try { data = JSON.parse(text); } catch { throw Object.assign(new Error('WebSignal returned an invalid response.'), { status: 502, code: 'WEBSIGNAL_BAD_RESPONSE' }); } }
-  return { status: response.status, data };
+    signal: AbortSignal.timeout(90_000),
+  };
+  return readWebsignalResponse(() => fetch(`${WEBSIGNAL_SERVICE_URL}${pathname}`, request),
+    method === 'GET' || keyedScan, request.signal);
+}
+
+// A sleeping service can return a gateway page before Python accepts traffic.
+// Share one deadline and replay only reads or owner-scoped, keyed scan creation.
+export async function readWebsignalResponse(sendRequest, replayable, signal,
+  sleep = ms => waitForRetry(ms, undefined, { signal }).catch(() => {})) {
+  const delays = [1000, 2500, 5000, 10000, 15000, 20000, 20000];
+  for (let attempt = 0; ; attempt++) {
+    let status = 0;
+    let temporary = true;
+    try {
+      const response = await sendRequest();
+      status = response.status;
+      if (status === 204) return { status, data: null };
+      temporary = [502, 503, 504].includes(status) || response.ok;
+      const text = await response.text();
+      let data;
+      try { data = JSON.parse(text); } catch { /* Never forward gateway HTML. */ }
+      if (data && typeof data === 'object' && ![502, 503, 504].includes(status)) {
+        return { status, data };
+      }
+    } catch {
+      // A connection reset can occur during startup. Keep credentials out of logs.
+    }
+    console.warn('WebSignal upstream unavailable', { status, attempt: attempt + 1 });
+    if (!temporary || !replayable || attempt >= delays.length || signal.aborted) {
+      throw Object.assign(new Error(status === 429
+        ? 'Too many website requests. Please try again later.'
+        : 'Website Intelligence could not connect to the scanner. Check Recent scans before trying again.'),
+        { status: status === 429 ? 429 : 503, code: 'WEBSIGNAL_UNAVAILABLE' });
+    }
+    await sleep(delays[attempt]);
+    if (signal.aborted) throw Object.assign(new Error('The scanner took too long to respond. Check Recent scans before retrying.'), { status: 504, code: 'WEBSIGNAL_TIMEOUT' });
+  }
 }
 
 function internalTokenMatches(req) {

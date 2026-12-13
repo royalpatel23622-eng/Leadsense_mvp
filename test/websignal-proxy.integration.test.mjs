@@ -13,7 +13,7 @@ const originalFetch = globalThis.fetch;
 const userId = '11111111-1111-4111-8111-111111111111';
 let server;
 let baseUrl;
-let pythonCalls = [];
+let pythonCalls = [], waking = false;
 let reserved = [];
 let isValidWebSignalServiceUrl;
 
@@ -23,6 +23,10 @@ globalThis.fetch = async (input, options = {}) => {
   if (url.hostname === 'supabase.websignal.test' && url.pathname === '/rest/v1/app_users') return new Response(JSON.stringify([{ id: userId, email: 'member@example.com', role: 'member', status: 'active', plan: 'free' }]), { status: 200, headers: { 'content-type': 'application/json' } });
   if (url.hostname === 'websignal.public.test') {
     pythonCalls.push({ url, options });
+    if (waking) {
+      waking = false;
+      return new Response('<html>Starting service</html>', { status: 503 });
+    }
     return new Response(JSON.stringify({ id: '33333333-3333-4333-8333-333333333333', status: 'queued' }), { status: 202, headers: { 'content-type': 'application/json' } });
   }
   throw new Error(`Unexpected upstream request ${url}`);
@@ -56,10 +60,13 @@ test('WebSignal calls require a LeadSense session and proxy owner identity only 
   assert.equal(denied.status, 401);
   assert.equal(pythonCalls.length, 0);
 
-  const accepted = await originalFetch(`${baseUrl}/api/websignal/scans`, { method: 'POST', headers: { origin: baseUrl, 'content-type': 'application/json', cookie: 'leadsense_at=valid-session' }, body: JSON.stringify({ url: 'https://public.example', pageLimit: 10, idempotency_key: 'scan-request-0001' }) });
+  waking = true;
+  const accepted = await originalFetch(`${baseUrl}/api/websignal/scans`, { method: 'POST', headers: { origin: baseUrl, 'content-type': 'application/json', cookie: 'leadsense_at=valid-session' }, body: JSON.stringify({ url: 'https://public.example', pageLimit: 20, idempotency_key: 'scan-request-0001' }) });
   assert.equal(accepted.status, 202);
   assert.equal((await accepted.json()).status, 'queued');
-  assert.equal(pythonCalls.length, 1);
+  assert.equal(pythonCalls.length, 2);
+  assert.equal(pythonCalls[1].options.body, pythonCalls[0].options.body);
+  assert.equal(JSON.parse(pythonCalls[1].options.body).max_pages, 20);
   assert.equal(pythonCalls[0].url.pathname, '/api/scans');
   assert.equal(pythonCalls[0].options.headers.Authorization, 'Bearer shared-internal-test-token');
   assert.equal(pythonCalls[0].options.redirect, 'error');
@@ -70,7 +77,7 @@ test('WebSignal calls require a LeadSense session and proxy owner identity only 
   assert.equal(next.status, 202);
   const limited = await originalFetch(`${baseUrl}/api/websignal/scans`, { method: 'POST', headers: { origin: baseUrl, 'content-type': 'application/json', cookie: 'leadsense_at=valid-session' }, body: JSON.stringify({ url: 'https://public.example' }) });
   assert.equal(limited.status, 429);
-  assert.equal(pythonCalls.length, 2);
+  assert.equal(pythonCalls.length, 3);
 });
 
 test('Python quota calls use the shared LeadSense AI quota endpoint and require the internal token', async () => {
@@ -80,4 +87,25 @@ test('Python quota calls use the shared LeadSense AI quota endpoint and require 
   const accepted = await originalFetch(`${baseUrl}/api/internal/websignal/ai-usage`, { method: 'POST', headers: { authorization: 'Bearer shared-internal-test-token', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'reserve', userId }) });
   assert.equal(accepted.status, 200);
   assert.deepEqual(reserved, [{ id: userId, category: 'websignal' }]);
+});
+
+test('WebSignal retries HTML and connection resets but never repeats unkeyed actions or quota denials', async () => {
+  const { readWebsignalResponse } = await import('../server.mjs');
+  const signal = new AbortController().signal;
+  const immediate = async () => {};
+  let calls = 0;
+  const result = await readWebsignalResponse(async () => {
+    if (++calls === 1) throw new TypeError('fetch failed');
+    if (calls === 2) return new Response('<html>Waking</html>');
+    return Response.json({ status: 'completed' });
+  }, true, signal, immediate);
+  assert.equal(result.data.status, 'completed');
+  for (const [status, replayable, expected] of [[502, false, 1], [429, true, 1], [503, true, 8], [401, true, 1]]) {
+    calls = 0;
+    await assert.rejects(readWebsignalResponse(async () => {
+      calls++;
+      return new Response('private gateway details', { status });
+    }, replayable, signal, immediate), error => !error.message.includes('private gateway details'));
+    assert.equal(calls, expected);
+  }
 });
